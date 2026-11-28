@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GFW 名单管理器</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="shell topbar-content">
+        <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>GFW 名单管理器</div>
+        <div class="actions">
+          <button id="import-open" class="button quiet" type="button" disabled>导入路由 JSON</button>
+          <button id="binding-open" class="button quiet" type="button" disabled>离线绑定设置</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="shell workspace">
+      <section id="connection" class="panel connection-panel" aria-labelledby="connection-title">
+        <div class="connection-heading">
+          <div>
+            <div class="heading-line">
+              <h2 id="connection-title">接入 v2rayN</h2>
+              <span id="connection-badge" class="connection-badge" hidden></span>
+            </div>
+            <p id="connection-intro" class="hint">选择 v2rayN 的解压目录，读取 GFW 方案并绑定一条规则管理个人代理域名。</p>
+          </div>
+          <div class="actions connection-actions">
+            <button id="connection-select" class="button primary" type="button" disabled>选择 v2rayN 文件夹</button>
+            <button id="connection-reload" class="button quiet" type="button" hidden>重新读取</button>
+            <button id="connection-disconnect" class="button quiet" type="button" hidden>断开连接</button>
+          </div>
+        </div>
+        <dl id="connection-source" class="connection-source" hidden>
+          <div><dt>GFW 方案</dt><dd id="connection-profile"></dd></div>
+          <div><dt>安装目录</dt><dd><code id="connection-folder"></code></dd></div>
+          <div><dt>规则数据库</dt><dd><code id="connection-database"></code></dd></div>
+        </dl>
+        <div id="connection-target" class="connection-target" hidden>
+          <div class="target-details">
+            <h3 id="target-label">待选择目标规则</h3>
+            <p id="target-detail" class="hint"></p>
+            <p id="target-preserved" class="hint" hidden></p>
+          </div>
+          <button id="target-open" class="button" type="button" disabled>选择目标规则</button>
+        </div>
+        <p id="connection-runtime" class="connection-runtime" role="status" hidden></p>
+        <p id="connection-error" class="error-text" role="alert" hidden></p>
+      </section>
+
+      <section class="page-heading" aria-labelledby="page-title">
+        <div>
+          <h1 id="page-title">个人代理名单</h1>
+          <p id="list-description">也可以离线编辑并保存个人域名名单。</p>
+        </div>
+        <div class="actions list-actions">
+          <button id="profile-import-open" class="button" type="button" hidden disabled>从其他规则导入</button>
+          <button id="entry-bulk" class="button" type="button" disabled>批量粘贴</button>
+          <button id="entry-add" class="button" type="button" disabled><span aria-hidden="true" class="plus">+</span> 添加域名</button>
+        </div>
+      </section>
+
+      <section id="load-error" class="notice" role="alert" hidden>
+        <p id="load-error-text"></p>
+        <div class="actions">
+          <button id="load-offline" class="button" type="button">使用离线名单</button>
+          <button id="load-retry" class="button" type="button">重新读取</button>
+        </div>
+      </section>
+
+      <section id="conflict" class="notice" aria-labelledby="conflict-title" hidden>
+        <div>
+          <h2 id="conflict-title" tabindex="-1">规则来源已有更新</h2>
+          <p id="conflict-description">草稿仍在。可以读取最新版并保留草稿改动，也可以放弃草稿。</p>
+          <p id="conflict-error" class="error-text" role="alert" hidden></p>
+        </div>
+        <div class="actions">
+          <button id="conflict-reload" class="button" type="button">读取并放弃</button>
+          <button id="conflict-merge" class="button primary" type="button">读取并合并</button>
+        </div>
+      </section>
+
+      <div class="work-grid">
+        <section class="panel list-panel" aria-labelledby="list-title">
+          <div class="panel-heading">
+            <div class="heading-line"><h2 id="list-title">域名规则</h2><span id="list-count" class="counter" aria-live="polite">0</span></div>
+            <button id="clear-open" class="button quiet small" type="button" disabled>清空名单</button>
+          </div>
+          <div class="list-tools">
+            <label class="search">
+              <span class="search-icon" aria-hidden="true"></span>
+              <span class="visually-hidden">搜索域名</span>
+              <input id="search" type="search" placeholder="搜索域名…" autocomplete="off" spellcheck="false" disabled />
+            </label>
+          </div>
+          <div class="table-scroll">
+            <table id="entry-table" hidden>
+              <caption class="visually-hidden">个人代理域名草稿</caption>
+              <thead><tr><th scope="col">域名</th><th scope="col">匹配方式</th><th scope="col" class="row-actions">操作</th></tr></thead>
+              <tbody id="entry-rows"></tbody>
+            </table>
+          </div>
+          <div id="empty" class="empty-state">
+            <span class="empty-icon" aria-hidden="true"></span>
+            <h3 id="empty-title">正在读取名单…</h3>
+            <p id="empty-text"></p>
+          </div>
+        </section>
+
+        <aside class="panel diff-panel" aria-labelledby="diff-title">
+          <div class="panel-heading"><h2 id="diff-title">变更预览</h2></div>
+          <div class="diff-body">
+            <div class="metrics" aria-label="变更数量">
+              <div class="metric add"><span>新增</span><strong id="diff-added-count">0</strong></div>
+              <div class="metric remove"><span>移除</span><strong id="diff-removed-count">0</strong></div>
+            </div>
+            <div id="diff-entries" class="diff-entries" hidden></div>
+            <p id="diff-empty" class="hint">暂无待保存变更。</p>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <footer class="bottom-bar">
+      <div class="shell bottom-content">
+        <div class="status"><span id="status-dot" class="status-dot" data-tone="neutral" aria-hidden="true"></span><p id="status" role="status">正在读取名单…</p></div>
+        <div class="actions">
+          <button id="restore-open" class="button" type="button" disabled>恢复上一版</button>
+          <button id="apply-open" class="button primary" type="button" disabled>保存离线名单</button>
+        </div>
+      </div>
+    </footer>
+
+    <dialog id="entry-dialog" aria-labelledby="editor-title">
+      <form id="editor-form">
+        <fieldset id="editor-fields">
+          <div class="modal-heading"><h2 id="editor-title">添加域名</h2></div>
+          <div class="modal-body">
+            <label id="host-label" class="field-label" for="host">域名或 HTTP(S) 网址</label>
+            <input id="host" class="field" type="text" placeholder="https://docs.example.com/help" autocomplete="off" spellcheck="false" />
+            <label id="hosts-label" class="field-label" for="hosts" hidden>域名或 HTTP(S) 网址，每行一条</label>
+            <textarea id="hosts" class="field" rows="7" placeholder="docs.example.com&#10;https://www.example.net/guide" autocomplete="off" spellcheck="false" hidden></textarea>
+            <label class="check-label"><input id="suffix" type="checkbox" /> 包含子域<span class="hint">（同时匹配此域名本身）</span></label>
+            <p id="editor-error" class="error-text" role="alert" hidden></p>
+            <section id="editor-preview" class="input-preview" aria-labelledby="editor-preview-title" hidden>
+              <h3 id="editor-preview-title" tabindex="-1">输入预览</h3>
+              <div id="editor-preview-body"></div>
+            </section>
+          </div>
+          <div class="modal-footer actions">
+            <button id="editor-cancel" class="button quiet" type="button">取消</button>
+            <button id="editor-check" class="button" type="submit">预览输入</button>
+            <button id="editor-stage" class="button primary" type="button" disabled>加入草稿</button>
+          </div>
+        </fieldset>
+      </form>
+    </dialog>
+
+    <dialog id="target-dialog" aria-labelledby="target-title" aria-describedby="target-intro">
+      <fieldset id="target-fields">
+        <div class="modal-heading"><h2 id="target-title" tabindex="-1">选择目标规则</h2></div>
+        <div class="modal-body">
+          <p id="target-intro" class="hint">选择要原地管理个人域名的一条规则。</p>
+          <fieldset class="import-rules" id="target-rules">
+            <legend class="visually-hidden">目标规则</legend>
+            <div id="target-options" class="target-options"></div>
+          </fieldset>
+          <label id="target-anchor-confirm" class="target-warning" hidden>
+            <input id="target-anchor-ack" type="checkbox" />
+            我确认管理含内置 geosite:gfw 主规则的这一行
+          </label>
+          <p id="target-error" class="error-text" role="alert" hidden></p>
+        </div>
+        <div class="modal-footer actions">
+          <button id="target-cancel" class="button quiet" type="button">取消</button>
+          <button id="target-confirm" class="button primary" type="button" disabled>绑定目标规则</button>
+        </div>
+      </fieldset>
+    </dialog>
+
+    <dialog id="import-dialog" aria-labelledby="import-title">
+      <fieldset id="import-fields">
+        <div class="modal-heading"><h2 id="import-title">导入 v2rayN 路由规则</h2></div>
+        <div class="modal-body">
+          <p id="import-description" class="hint">选择要导入的代理规则，预览可加入草稿的域名。</p>
+          <div id="import-rules" class="import-rules"></div>
+          <section id="import-preview" class="input-preview" aria-labelledby="import-preview-title" hidden>
+            <h3 id="import-preview-title" tabindex="-1">导入预览</h3>
+            <div id="import-preview-body"></div>
+          </section>
+        </div>
+        <div class="modal-footer actions">
+          <button id="import-cancel" class="button quiet" type="button">取消</button>
+          <button id="import-check" class="button" type="button" disabled>预览所选</button>
+          <button id="import-stage" class="button primary" type="button" disabled>加入草稿</button>
+        </div>
+      </fieldset>
+    </dialog>
+
+    <dialog id="binding-dialog" class="wide-dialog" aria-labelledby="binding-title">
+      <fieldset id="binding-fields">
+        <div class="modal-heading"><h2 id="binding-title">离线名单绑定</h2></div>
+        <div class="modal-body">
+          <p id="binding-error" class="error-text" role="alert" hidden></p>
+          <dl id="binding-paths" class="paths" hidden>
+            <div><dt>自定义规则集映射</dt><dd><code id="mapping-path"></code></dd></div>
+            <div><dt>个人名单规则文件</dt><dd><code id="rules-path"></code></dd></div>
+            <div><dt>应用数据目录</dt><dd><code id="data-dir"></code></dd></div>
+          </dl>
+          <ol class="setup-steps">
+            <li>初始化名单文件。在 v2rayN 的当前 GFW 方案中全选规则，使用「导出所选规则」复制到剪贴板，再用文本编辑器另存为 UTF-8 JSON。保留原方案，在新测试方案中从文件导入完整规则，并复制原方案级设置。</li>
+            <li>将上方映射文件填入测试方案的「自定义 sing-box rule set」。已有自定义映射时，将个人名单映射合并到其中并检查 tag 冲突。</li>
+            <li>新增一条域名为 <code>geosite:personal-proxy</code> 的规则，出站选择 <code>proxy</code>，类型选择路由和 DNS（<code>ALL</code>）。将其放在安全限制、私网和明确直连例外之后，内置 GFW 和兜底规则之前。</li>
+            <li>启用测试方案和规则模式，用样例验证代理出站与 DNS 命中。迁移旧条目后，在测试方案中移除重复的原规则条目。</li>
+          </ol>
+          <p class="hint">删除个人条目后，连接由 v2rayN 现有规则决定。整个接入可以通过切回原方案撤销。</p>
+        </div>
+        <div class="modal-footer actions">
+          <button id="binding-initialize" class="button" type="button">初始化名单文件</button>
+          <button id="binding-reveal" class="button" type="button" disabled>打开数据目录</button>
+          <button id="binding-close" class="button primary" type="button">完成</button>
+        </div>
+      </fieldset>
+    </dialog>
+
+    <dialog id="review-dialog" aria-labelledby="review-title">
+      <fieldset id="review-fields">
+        <div class="modal-heading"><h2 id="review-title" tabindex="-1">核对变更</h2></div>
+        <div class="modal-body">
+          <p id="review-description" class="hint"></p>
+          <div id="review-diff" class="diff-entries" hidden></div>
+          <p id="review-error" class="error-text" role="alert" hidden></p>
+        </div>
+        <div class="modal-footer actions">
+          <button id="review-cancel" class="button quiet" type="button">取消</button>
+          <button id="review-confirm" class="button primary" type="button">确认应用</button>
+        </div>
+      </fieldset>
+    </dialog>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,20 @@
+{
+  "identifier": "main",
+  "description": "本地名单管理窗口",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-load-list",
+    "allow-choose-v2rayn-folder",
+    "allow-disconnect-v2rayn",
+    "allow-preview-inputs",
+    "allow-select-v2rayn-import",
+    "allow-select-target-rule",
+    "allow-list-profile-import-rules",
+    "allow-apply-list",
+    "allow-restore-previous",
+    "allow-initialize-binding",
+    "allow-reveal-binding"
+  ]
+}
