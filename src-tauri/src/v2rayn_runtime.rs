@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::ruleset::PERSONAL_TAG;
 use crate::v2rayn_rules::{TargetRuleRef, read_target_rule};
 
+#[cfg(test)]
 const GFW_TAG: &str = "geosite-gfw";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -24,9 +25,8 @@ pub enum RuntimeTarget<'a> {
         rule_set: &'a str,
         target: Option<&'a TargetRuleRef>,
     },
-    Hot {
-        path: &'a Path,
-    },
+    #[cfg(test)]
+    Hot { path: &'a Path },
 }
 
 pub fn check(folder: &Path, active: bool, target: RuntimeTarget<'_>) -> RuntimeStatus {
@@ -61,6 +61,7 @@ pub fn check(folder: &Path, active: bool, target: RuntimeTarget<'_>) -> RuntimeS
                 }));
             !has_stale_mount && rules.iter().filter_map(runtime_proxy_rule).eq(expected)
         }
+        #[cfg(test)]
         RuntimeTarget::Hot { path } => hot_ruleset_mounted(folder, &config, rules, path),
     };
     if matches_config {
@@ -70,7 +71,8 @@ pub fn check(folder: &Path, active: bool, target: RuntimeTarget<'_>) -> RuntimeS
     }
 }
 
-pub fn supports_hot_reload(folder: &Path) -> bool {
+#[cfg(test)]
+fn supports_hot_reload(folder: &Path) -> bool {
     sing_box_config(folder).is_some()
 }
 
@@ -271,6 +273,7 @@ fn references_tag(rule: &Value, tag: &str) -> bool {
             .is_some_and(|rules| rules.iter().any(|rule| references_tag(rule, tag)))
 }
 
+#[cfg(test)]
 fn hot_ruleset_mounted(folder: &Path, config: &Value, route_rules: &[Value], path: &Path) -> bool {
     let Some(rule_sets) = config["route"]["rule_set"].as_array() else {
         return false;
@@ -322,6 +325,7 @@ fn hot_ruleset_mounted(folder: &Path, config: &Value, route_rules: &[Value], pat
         || rules.iter().any(|rule| references_tag(rule, PERSONAL_TAG))
 }
 
+#[cfg(test)]
 fn same_file_path(expected: &Path, actual: &Path) -> bool {
     fs::canonicalize(expected)
         .is_ok_and(|expected| fs::canonicalize(actual).is_ok_and(|actual| actual == expected))

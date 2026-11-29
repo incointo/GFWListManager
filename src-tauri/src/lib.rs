@@ -351,6 +351,7 @@ impl AppState {
                 | ProfileError::AmbiguousProfile
                 | ProfileError::InvalidRules(_)
                 | ProfileError::HotBindingChanged
+                | ProfileError::LegacyHotMigration { .. }
                 | ProfileError::UnsupportedDatabase),
             ) => {
                 let catalog = RoutingGroups::new(folder, self.data_dir.clone()).list();
@@ -719,34 +720,6 @@ fn check_runtime_status(state: State<'_, AppState>) -> Result<AppSnapshot, Comma
 }
 
 #[tauri::command]
-fn enable_hot_reload(
-    expected_revision: String,
-    state: State<'_, AppState>,
-) -> Result<AppSnapshot, CommandError> {
-    set_hot_reload(&state, &expected_revision, true)
-}
-
-#[tauri::command]
-fn disable_hot_reload(
-    expected_revision: String,
-    state: State<'_, AppState>,
-) -> Result<AppSnapshot, CommandError> {
-    set_hot_reload(&state, &expected_revision, false)
-}
-
-fn set_hot_reload(
-    state: &AppState,
-    expected_revision: &str,
-    enabled: bool,
-) -> Result<AppSnapshot, CommandError> {
-    let _lock = state.lock_connection()?;
-    let profile = connected_profile(state)?;
-    Ok(AppSnapshot::Connected(Box::new(
-        profile.set_hot_reload(enabled, expected_revision)?,
-    )))
-}
-
-#[tauri::command]
 fn set_auto_restart(
     expected_revision: String,
     enabled: bool,
@@ -908,8 +881,6 @@ pub fn run() {
             apply_list,
             restore_previous,
             check_runtime_status,
-            enable_hot_reload,
-            disable_hot_reload,
             set_auto_restart,
             restart_v2rayn,
             initialize_binding,

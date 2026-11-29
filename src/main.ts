@@ -1,8 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 
 type MatchKind = 'exact' | 'suffix';
-type RuntimeCommand = 'enable_hot_reload' | 'disable_hot_reload' | 'restart_v2rayn'
-  | 'set_auto_restart' | 'check_runtime_status';
+type RuntimeCommand = 'restart_v2rayn' | 'set_auto_restart' | 'check_runtime_status';
 
 interface Entry {
   host: string;
@@ -36,7 +35,6 @@ interface V2raynConnection {
   canWrite: boolean;
   runtimeStatus: 'pending' | 'current' | 'inactive' | 'unverified';
   syncMode: 'inline' | 'hotReload';
-  canEnableHotReload: boolean;
   autoRestart: boolean;
   runtimeNotice?: string | null;
   targetRule: TargetRuleRef | null;
@@ -319,6 +317,7 @@ export function personalImportBlock(snapshot?: Snapshot): string {
   if (!snapshot) return '请先读取个人名单。';
   if (snapshot.connection?.needsTargetSelection) return '请先绑定目标规则，再导入个人域名。';
   if (snapshot.connection?.canWrite === false) return '当前个人名单为只读，无法导入域名。';
+  if (snapshot.connection?.syncMode === 'hotReload') return '请先恢复直写规则，再编辑或导入个人名单。';
   if (snapshot.groupConnection && !snapshot.connection) {
     return '当前没有可编辑的个人名单。请先在 v2rayN 选择 GFW 方案并重新读取。';
   }
@@ -480,10 +479,7 @@ function start() {
     button('restore-open').disabled = !canEdit || conflict || !base?.canRestore;
     button('conflict-merge').disabled = busy || sourceChanged;
     const hotReload = connection?.syncMode === 'hotReload';
-    const canSwitchMode = !!connection?.canWrite && (hotReload || connection.canEnableHotReload);
-    button('connection-mode-toggle').disabled = !canRead || conflict || !canSwitchMode || hasChanges();
-    el('connection-mode-draft').hidden = !canSwitchMode || !hasChanges();
-    button('connection-restart').disabled = !canRead || conflict || !connection?.active
+    button('connection-restart').disabled = !canRead || conflict || hotReload || !connection?.active
       || connection.needsTargetSelection;
     button('connection-runtime-check').disabled = !canRead || !connection || conflict;
     autoRestart.disabled = !canRead || conflict || !connection?.canWrite;
@@ -683,7 +679,7 @@ function start() {
     const { targetRule, targetRuleLabel, targetRuleIndex, targetRulePosition, candidates,
       needsTargetSelection, preservedPatternCount, otherImportableCount } = connection;
     const hotReload = connection.syncMode === 'hotReload';
-    setText('connection-mode', hotReload ? '本地规则集热重载（sing-box）' : '直写规则数据库');
+    setText('connection-mode', hotReload ? '旧版热重载待恢复' : '直写规则数据库');
     el('connection-target').dataset.pending = String(needsTargetSelection);
     button('target-open').hidden = hotReload;
     setText('target-open', needsTargetSelection ? '选择目标规则' : '切换目标规则');
@@ -698,27 +694,24 @@ function start() {
       ? '请绑定一条规则以启用名单编辑和同步。'
       : newManaged ? '首次同步非空名单时在 geosite:gfw 之前创建。'
       : [positionLabel(targetRulePosition), selected?.enabled === false ? '已停用' : '已启用',
-        selected?.containsGfw ? '含内置 GFW 主规则' : '', hotReload ? '切回直写规则后可换绑' : '']
+        selected?.containsGfw ? '含内置 GFW 主规则' : '', hotReload ? '恢复直写规则后可换绑' : '']
         .filter(Boolean).join(' · '));
     message('target-preserved', preservedPatternCount > 0
       ? '同步时保留同行的 ' + preservedPatternCount + ' 个非个人匹配项。' : '');
     setText('profile-import-open', '从其他规则导入（' + otherImportableCount + '）');
-    const [label, description, tone] = {
-      current: ['内核配置已核验', hotReload
-        ? 'v2rayN 生成的内核配置已挂载本地规则集。sing-box 会监听名单文件的更新。'
-        : 'v2rayN 生成的内核配置与已同步的名单一致。', 'success'],
-      inactive: ['GFW 方案未激活', '请在 v2rayN 切换到此 GFW 方案，加载个人规则。', 'neutral'],
-      pending: ['待重新加载', hotReload
-        ? '请在 v2rayN 点击「重启服务」或按 F5 挂载本地规则集。'
-        : '请在 v2rayN 点击「重启服务」或按 F5，重新生成内核配置。', 'warning'],
-      unverified: ['内核配置未核验', '核验取决于内核类型和 v2rayN 已生成的配置。可重启服务后再核验。', 'neutral'],
-    }[connection.runtimeStatus];
+    const [label, description, tone] = hotReload
+      ? ['旧版热重载规则待恢复', connection.canWrite
+        ? '请重新读取规则数据库以恢复直写规则，然后在 v2rayN 按 F5。'
+        : '当前规则组为只读。恢复写入权限后，请重新读取规则数据库。', 'warning']
+      : {
+        current: ['内核配置已核验', 'v2rayN 生成的内核配置与已同步的名单一致。', 'success'],
+        inactive: ['GFW 方案未激活', '请在 v2rayN 切换到此 GFW 方案，加载个人规则。', 'neutral'],
+        pending: ['待重新加载', '请在 v2rayN 点击「重启服务」或按 F5，重新生成内核配置。', 'warning'],
+        unverified: ['内核配置未核验', '同步后可在 v2rayN 按 F5 重新加载规则，再核验配置。', 'neutral'],
+      }[connection.runtimeStatus];
     setText('connection-runtime-label', label);
     setText('connection-runtime', description);
     el('connection-runtime-dot').dataset.tone = tone;
-    setText('connection-mode-toggle', hotReload ? '切回直写规则' : '启用免重启热重载');
-    button('connection-mode-toggle').hidden = !hotReload && !connection.canEnableHotReload;
-    el('connection-mode-help').hidden = hotReload || connection.canEnableHotReload || !connection.canWrite;
     button('connection-restart').classList.toggle('primary', connection.runtimeStatus === 'pending');
     el('connection-auto-restart-label').hidden = hotReload || needsTargetSelection;
     autoRestart.checked = connection.autoRestart;
@@ -1601,8 +1594,6 @@ function start() {
     const review = dialog('review-dialog').open;
     const errorId = review ? 'review-error' : 'connection-error';
     const [progress, success] = {
-      enable_hot_reload: ['正在启用免重启热重载…', '已配置本地规则集。'],
-      disable_hot_reload: ['正在切回直写规则…', '已切回直写规则。'],
       restart_v2rayn: ['正在重启 v2rayN 并等待生成内核配置…', '已重新启动 v2rayN。'],
       set_auto_restart: ['正在保存自动重启设置…', enabled ? '已开启同步后自动重启。' : '已关闭同步后自动重启。'],
       check_runtime_status: ['正在核验内核配置…', '已更新内核配置核验结果。'],
@@ -1651,8 +1642,7 @@ function start() {
     message('review-error', '');
     const connection = base?.connection;
     const destination = connection ? 'v2rayN 的「' + connection.profileName + '」方案' : '离线名单';
-    const target = connection?.syncMode === 'hotReload' ? destination + '的本地热重载规则集'
-      : connection ? destination + '中的「' + el('target-label').textContent + '」' : destination;
+    const target = connection ? destination + '中的「' + el('target-label').textContent + '」' : destination;
     const restartOnSync = connection?.autoRestart && connection.syncMode === 'inline' && connection.active
       ? '写入后会重启 v2rayN，代理连接可能短暂中断。' : '';
     const content = {
@@ -1689,16 +1679,6 @@ function start() {
         description: '当前有未同步的草稿。成功绑定其他目标规则后，将放弃这份草稿。你也可以取消并先同步草稿。',
         confirm: '继续选择规则',
       },
-      enable_hot_reload: {
-        title: '启用免重启热重载',
-        description: '将个人域名迁入 sing-box 本地规则集。首次启用后，请重启 v2rayN 或在 v2rayN 按 F5 挂载规则集，之后同步会直接更新名单文件。',
-        confirm: '启用热重载',
-      },
-      disable_hot_reload: {
-        title: '切回直写规则',
-        description: '将个人域名写回 v2rayN 规则数据库。请重启 v2rayN 或在 v2rayN 按 F5 重新加载规则。',
-        confirm: '切回直写规则',
-      },
       restart_v2rayn: {
         title: '重启 v2rayN',
         description: '将关闭并重新启动已连接目录中的 v2rayN。代理连接可能短暂中断。'
@@ -1732,9 +1712,7 @@ function start() {
       await undoGroupImport();
       return;
     }
-    if (reviewAction === 'enable_hot_reload' || reviewAction === 'disable_hot_reload'
-      || reviewAction === 'restart_v2rayn' || reviewAction === 'set_auto_restart') {
-      if ((reviewAction === 'enable_hot_reload' || reviewAction === 'disable_hot_reload') && hasChanges()) return;
+    if (reviewAction === 'restart_v2rayn' || reviewAction === 'set_auto_restart') {
       await runRuntimeCommand(reviewAction, reviewAction === 'set_auto_restart' ? true : undefined);
       return;
     }
@@ -1755,8 +1733,7 @@ function start() {
       search.focus();
       return;
     }
-    if (!base || (base.groupConnection && !base.connection) || conflict || base.connection?.canWrite === false
-      || base.connection?.needsTargetSelection) return;
+    if (!base || conflict || personalImportBlock(base)) return;
     const expectedRevision = base.revision;
     const restore = reviewAction === 'restore';
     await withBusy(async () => {
@@ -1765,9 +1742,7 @@ function start() {
           ? await invoke<Snapshot>('restore_previous', { expectedRevision })
           : await invoke<Snapshot>('apply_list', { entries: draft, expectedRevision });
         acceptSnapshot(next);
-        if (next.connection?.syncMode === 'hotReload') {
-          status(restore ? '已将上一版写入本地规则集。' : '变更已写入本地规则集。', 'success');
-        } else if (next.connection) {
+        if (next.connection) {
           status(restore ? '已将上一版写入 v2rayN 方案。' : '变更已写入 v2rayN 方案。', 'success');
         } else {
           status(restore ? '已恢复上一版离线名单。' : '已保存离线名单。', 'success');
@@ -1815,8 +1790,6 @@ function start() {
   input('group-import-name').oninput = syncControls;
   el<HTMLSelectElement>('group-overwrite-target').onchange = renderGroupImport;
   el<HTMLSelectElement>('group-import-domain-strategy').onchange = renderGroupImport;
-  button('connection-mode-toggle').onclick = () => openReview(base?.connection?.syncMode === 'hotReload'
-    ? 'disable_hot_reload' : 'enable_hot_reload');
   button('connection-restart').onclick = () => openReview('restart_v2rayn');
   button('connection-runtime-check').onclick = () => runRuntimeCommand('check_runtime_status');
   autoRestart.onchange = () => {

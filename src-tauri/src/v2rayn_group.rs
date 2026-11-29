@@ -6,6 +6,7 @@ use crate::store::{StoreError, persist, stage};
 use crate::v2rayn_profile::{
     Installation, ProfileError, V2raynProfile, display_path, routing_columns,
 };
+use crate::v2rayn_rules::contains_legacy_hot_marker;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{
     Connection, MAIN_DB, OpenFlags, Row, TransactionBehavior, params, params_from_iter,
@@ -96,6 +97,8 @@ pub enum GroupError {
     HotReload,
     #[error("无法读取热重载组的完整个人名单。请在 v2rayN 核对规则集配置后重试。")]
     HotExport,
+    #[error("规则含有旧版个人热重载标记，Xray 无法加载。请用名单管理器重新导出完整路由组。")]
+    LegacyHotMarker,
     #[error("此数据库无法设置活动路由组。")]
     UnsupportedActivation,
     #[error("停用的路由组无法设为活动方案。")]
@@ -125,6 +128,7 @@ impl GroupError {
             Self::NotFound => "group_not_found",
             Self::Locked => "group_locked",
             Self::HotReload | Self::HotExport => "group_hot_reload",
+            Self::LegacyHotMarker => "legacy_hot_marker",
             Self::UnsupportedActivation | Self::DisabledActivation => "group_activation",
             Self::InvalidName | Self::InvalidStrategy | Self::IntegerRange => "invalid_group",
             Self::NoBackup => "no_group_backup",
@@ -208,7 +212,11 @@ impl GroupRow {
         } else {
             self.fields.raw_rules()
         };
-        Ok(parse_group_rules(raw)?)
+        let rules = parse_group_rules(raw)?;
+        if contains_legacy_hot_marker(raw).map_err(ProfileError::from)? {
+            return Err(GroupError::LegacyHotMarker);
+        }
+        Ok(rules)
     }
 
     fn editable(&self) -> Result<(), GroupError> {
@@ -307,6 +315,12 @@ impl ActivationBackup {
 }
 
 impl GroupBackup {
+    fn restores_legacy_hot_marker(&self) -> bool {
+        self.before_fields
+            .as_ref()
+            .is_some_and(|fields| contains_legacy_hot_marker(fields.raw_rules()).unwrap_or(false))
+    }
+
     fn matches(&self, table: &GroupTable) -> bool {
         let activated_since_creation = self.before_fields.is_none()
             && table.effective_active.as_ref() == Some(&self.target_id)
@@ -410,7 +424,7 @@ impl RoutingGroups {
             self.read_journal(&installation)
                 .ok()
                 .and_then(|journal| journal.resolved(&table.revision))
-                .filter(|backup| backup.matches(&table))
+                .filter(|backup| backup.matches(&table) && !backup.restores_legacy_hot_marker())
                 .and_then(|backup| table.row(&backup.target_id).ok())
                 .map(|row| row.display_name().to_owned())
         };
@@ -482,6 +496,9 @@ impl RoutingGroups {
         };
 
         let rules = serde_json::to_string(&inspection.rules)?;
+        if contains_legacy_hot_marker(&rules).map_err(ProfileError::from)? {
+            return Err(GroupError::LegacyHotMarker);
+        }
         let count = i32::try_from(inspection.rules.len()).map_err(|_| GroupError::IntegerRange)?;
         let target = match options.mode {
             GroupImportMode::Create => None,
@@ -585,6 +602,9 @@ impl RoutingGroups {
         target.editable()?;
         if !backup.matches(&before) {
             return Err(GroupError::Conflict);
+        }
+        if backup.restores_legacy_hot_marker() {
+            return Err(GroupError::LegacyHotMarker);
         }
         let remarks = target.display_name().to_owned();
         let affected_active = backup.activation.is_some()

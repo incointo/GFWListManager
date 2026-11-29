@@ -3,13 +3,14 @@ use crate::connection::{
     save_profile_state,
 };
 use crate::domain::Entry;
-use crate::store::{Snapshot, StoreError};
-use crate::v2rayn_hot::{HotError, HotPaths};
+use crate::ruleset::parse_ruleset;
+use crate::store::{StoreError, read_if_present};
+use crate::v2rayn_hot::HotPaths;
 use crate::v2rayn_rules::{
     GfwPosition, OtherRuleImport, RuleCandidate, RulesError, TargetRuleInspection, TargetRuleRef,
-    disable_hot_rule, enable_hot_rule, has_gfw_tag, inline_hot_rule, inspect_rules,
+    contains_legacy_hot_marker, disable_hot_rule, has_gfw_tag, inline_hot_rule, inspect_rules,
     list_other_importable_rules, merge_target_rule, read_target_rule, target_index_guard,
-    validate_hot_rule, validate_target_selection,
+    validate_target_selection,
 };
 pub use crate::v2rayn_runtime::RuntimeStatus;
 use crate::v2rayn_runtime::{self, RuntimeTarget};
@@ -100,14 +101,13 @@ pub enum ProfileError {
     InvalidRules(#[from] RulesError),
     #[error("v2rayN 路由规则数量超出支持范围。")]
     RuleCount,
-    #[error("当前核心或数据库不支持 sing-box 热重载。")]
-    UnsupportedHotReload,
-    #[error("请先退出热重载，再切换目标规则。")]
-    HotTargetLocked,
-    #[error("热重载绑定已在 v2rayN 中更改，请检查该方案的自定义规则集配置。")]
+    #[error("无法将旧版热重载迁移到直写规则。{source}")]
+    LegacyHotMigration {
+        #[source]
+        source: Box<ProfileError>,
+    },
+    #[error("无法核验旧版热重载的绑定或个人域名文件，请检查该方案的自定义规则集配置。")]
     HotBindingChanged,
-    #[error(transparent)]
-    Hot(#[from] HotError),
     #[error(transparent)]
     HotStore(#[from] StoreError),
 }
@@ -125,10 +125,8 @@ impl ProfileError {
             Self::InvalidRules(_) | Self::RuleCount => "invalid_rules",
             Self::Io { .. } | Self::Backup(_) => "io",
             Self::Database(_) => "database",
-            Self::UnsupportedHotReload => "hot_unsupported",
-            Self::HotTargetLocked => "hot_target_locked",
+            Self::LegacyHotMigration { .. } => "legacy_hot_migration",
             Self::HotBindingChanged => "conflict",
-            Self::Hot(error) => error.code(),
             Self::HotStore(error) => error.code(),
         }
     }
@@ -161,7 +159,6 @@ struct ProfileRow {
     name: Option<String>,
     rules: StoredRules,
     custom_mapping: Option<String>,
-    supports_custom_mapping: bool,
     enabled: bool,
     locked: bool,
     active: bool,
@@ -188,13 +185,17 @@ struct ProfileBackup {
 enum Edit<'a> {
     Apply(&'a [Entry]),
     Restore,
-    SetHot(bool),
 }
 
-struct ActiveHot {
-    paths: HotPaths,
-    source: Snapshot,
-    mapping_revision: String,
+struct LegacyHotUpdate {
+    profile_id: String,
+    before: SavedProfile,
+    after: SavedProfile,
+    mapping_before: Option<String>,
+    mapping_after: Option<String>,
+    rules: StoredRules,
+    source_path: PathBuf,
+    source_bytes: Vec<u8>,
 }
 
 struct ProfileTarget {
@@ -209,14 +210,22 @@ impl V2raynProfile {
 
     pub fn load(&self) -> Result<ProfileSnapshot, ProfileError> {
         let installation = Installation::discover(&self.folder)?;
+        let migrated = self.migrate_legacy_hot(&installation)?;
         let conn = installation.open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let profile = installation.select(&conn)?;
         let remembered = self.get_profile_state(&installation, &profile)?;
         let target = resolve_target(&profile.row.rules, &remembered)?;
         if remembered != target.state {
-            self.save_profile_state(&installation, &profile, &target.state)?;
+            self.save_profile_state(&installation, &profile.row.id, &target.state)?;
         }
-        self.snapshot(&installation, &profile, &profile.row.rules, target, false)
+        let mut snapshot =
+            self.snapshot(&installation, &profile, &profile.row.rules, target, false)?;
+        if migrated > 0 {
+            snapshot.connection.runtime_notice = Some(format!(
+                "已将 {migrated} 个旧版热重载方案迁移为直写规则，个人域名已保留。请重新加载 v2rayN 内核应用。"
+            ));
+        }
+        Ok(snapshot)
     }
 
     pub fn select_target(
@@ -231,13 +240,8 @@ impl V2raynProfile {
         let remembered = self.get_profile_state(&installation, &profile)?;
         let rules = &profile.row.rules;
         let current = resolve_target(rules, &remembered)?;
-        let hot = self.active_hot(&profile, rules, &current.state)?;
-        let revision = self.revision(&installation, &profile, rules, &current.state, hot.as_ref());
-        if revision != expected_revision {
+        if installation.revision(&profile, rules, &current.state) != expected_revision {
             return Err(ProfileError::Conflict);
-        }
-        if hot.is_some() {
-            return Err(ProfileError::HotTargetLocked);
         }
         if current.inspection.selected.as_ref() != Some(target) {
             validate_target_selection(&rules.rule_set, target, &remembered.tracking)?;
@@ -254,7 +258,7 @@ impl V2raynProfile {
         }
         let snapshot = self.snapshot(&installation, &profile, rules, next, false)?;
         if remembered != selected {
-            self.save_profile_state(&installation, &profile, &selected)?;
+            self.save_profile_state(&installation, &profile.row.id, &selected)?;
         }
         Ok(snapshot)
     }
@@ -269,9 +273,7 @@ impl V2raynProfile {
         let remembered = self.get_profile_state(&installation, &profile)?;
         let rules = &profile.row.rules;
         let current = resolve_target(rules, &remembered)?;
-        let hot = self.active_hot(&profile, rules, &current.state)?;
-        let revision = self.revision(&installation, &profile, rules, &current.state, hot.as_ref());
-        if revision != expected_revision {
+        if installation.revision(&profile, rules, &current.state) != expected_revision {
             return Err(ProfileError::Conflict);
         }
         let target = current
@@ -291,14 +293,6 @@ impl V2raynProfile {
 
     pub fn restore(&self, expected_revision: &str) -> Result<ProfileSnapshot, ProfileError> {
         self.edit(expected_revision, Edit::Restore)
-    }
-
-    pub fn set_hot_reload(
-        &self,
-        enabled: bool,
-        expected_revision: &str,
-    ) -> Result<ProfileSnapshot, ProfileError> {
-        self.edit(expected_revision, Edit::SetHot(enabled))
     }
 
     pub fn set_auto_restart(
@@ -330,19 +324,11 @@ impl V2raynProfile {
             return Err(ProfileError::ReadOnly);
         }
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut profile = installation.select_for_edit(&transaction)?;
+        let profile = installation.select_for_edit(&transaction)?;
         let remembered = self.get_profile_state(&installation, &profile)?;
-        let current = profile.row.rules.clone();
-        let target = resolve_target(&current, &remembered)?;
-        let hot = self.active_hot(&profile, &current, &target.state)?;
-        if self.revision(
-            &installation,
-            &profile,
-            &current,
-            &target.state,
-            hot.as_ref(),
-        ) != expected_revision
-        {
+        let current = &profile.row.rules;
+        let target = resolve_target(current, &remembered)?;
+        if installation.revision(&profile, current, &target.state) != expected_revision {
             return Err(ProfileError::Conflict);
         }
         if profile.row.locked {
@@ -354,96 +340,7 @@ impl V2raynProfile {
             .as_ref()
             .ok_or(ProfileError::NeedsTargetSelection)?;
 
-        if let Some(hot) = hot.as_ref() {
-            let store = hot.paths.store();
-            match edit {
-                Edit::Apply(entries) => {
-                    let source = store.apply_list(entries, &hot.source.revision)?;
-                    return self.make_snapshot(
-                        &installation,
-                        &profile,
-                        &current,
-                        target,
-                        false,
-                        Some(ActiveHot {
-                            paths: hot.paths.clone(),
-                            source,
-                            mapping_revision: hot.mapping_revision.clone(),
-                        }),
-                    );
-                }
-                Edit::Restore => {
-                    let source = store.restore_previous(&hot.source.revision)?;
-                    return self.make_snapshot(
-                        &installation,
-                        &profile,
-                        &current,
-                        target,
-                        false,
-                        Some(ActiveHot {
-                            paths: hot.paths.clone(),
-                            source,
-                            mapping_revision: hot.mapping_revision.clone(),
-                        }),
-                    );
-                }
-                Edit::SetHot(_) => {}
-            }
-        }
-
-        let mapping_before = profile.row.custom_mapping.clone();
-        let mut next_mapping = mapping_before.clone();
-        let transition = matches!(edit, Edit::SetHot(_));
         let (next, next_state) = match edit {
-            Edit::SetHot(true) if hot.is_none() => {
-                if !profile.row.supports_custom_mapping
-                    || !v2rayn_runtime::supports_hot_reload(&installation.folder)
-                {
-                    return Err(ProfileError::UnsupportedHotReload);
-                }
-                let entries = read_target_rule(&current.rule_set, &binding.target_rule)?;
-                let merged = enable_hot_rule(
-                    &current.rule_set,
-                    &binding.target_rule,
-                    &target.state.tracking,
-                )?;
-                let (rules, mut state) = merged_rules(merged.rule)?;
-                let generation = uuid::Uuid::new_v4();
-                let paths = HotPaths::new(&self.app_data, generation);
-                let contents = paths.initial_contents(
-                    &installation.folder,
-                    mapping_before.as_deref(),
-                    &entries,
-                )?;
-                paths.replace(&Default::default(), &contents)?;
-                next_mapping = Some(paths.mapping.to_string_lossy().into_owned());
-                state.hot_reload = Some(SavedHotReload {
-                    generation,
-                    previous_mapping: mapping_before.clone(),
-                    layout: merged.layout,
-                });
-                (rules, state)
-            }
-            Edit::SetHot(false) if hot.is_some() => {
-                let hot = hot.as_ref().expect("matched active hot reload");
-                let hot_state = target
-                    .state
-                    .hot_reload
-                    .as_ref()
-                    .expect("matched active hot reload");
-                let merged = disable_hot_rule(
-                    &current.rule_set,
-                    &binding.target_rule,
-                    &hot.source.entries,
-                    &target.state.tracking,
-                    hot_state.layout.as_ref(),
-                )?;
-                next_mapping = hot_state.previous_mapping.clone();
-                merged_rules(merged)?
-            }
-            Edit::SetHot(_) => {
-                return self.snapshot(&installation, &profile, &current, target, false);
-            }
             Edit::Apply(entries) => {
                 let merged = merge_target_rule(
                     &current.rule_set,
@@ -452,7 +349,7 @@ impl V2raynProfile {
                     &target.state.tracking,
                 )?;
                 if merged.rule_set == current.rule_set {
-                    return self.snapshot(&installation, &profile, &current, target, false);
+                    return self.snapshot(&installation, &profile, current, target, false);
                 }
                 merged_rules(merged)?
             }
@@ -467,128 +364,173 @@ impl V2raynProfile {
                 })?;
                 let backup: ProfileBackup =
                     serde_json::from_slice(&bytes).map_err(ProfileError::Backup)?;
-                if backup.state.hot_reload.is_some() {
+                if backup.state.hot_reload.is_some()
+                    || contains_legacy_hot_marker(&backup.rules.rule_set)?
+                {
                     return Err(ProfileError::Conflict);
                 }
                 (backup.rules, backup.state)
             }
         };
-        if current == next && target.state == next_state && mapping_before == next_mapping {
-            return self.snapshot(&installation, &profile, &current, target, false);
+        if current == &next && target.state == next_state {
+            return self.snapshot(&installation, &profile, current, target, false);
         }
         let next_target = resolve_target(&next, &next_state)?;
         if next_target.state != next_state || next_state.binding.is_none() {
             return Err(ProfileError::Conflict);
         }
-        profile.row.custom_mapping = next_mapping;
-        let snapshot = self.snapshot(&installation, &profile, &next, next_target, !transition)?;
-
-        if !transition {
-            self.save_backup(
-                &installation.backup_key(&profile, &next, &next_state),
-                &current,
-                &target.state,
-            )?;
-        }
-        let updated = if transition {
-            transaction.execute(
-                "UPDATE RoutingItem SET RuleSet = ?1, RuleNum = ?2, CustomRulesetPath4Singbox = ?3 WHERE Id = ?4",
-                params![next.rule_set, next.rule_num, profile.row.custom_mapping, profile.row.id],
-            )?
-        } else {
-            transaction.execute(
-                "UPDATE RoutingItem SET RuleSet = ?1, RuleNum = ?2 WHERE Id = ?3",
-                params![next.rule_set, next.rule_num, profile.row.id],
-            )?
-        };
+        let snapshot = self.snapshot(&installation, &profile, &next, next_target, true)?;
+        self.save_backup(
+            &installation.backup_key(&profile, &next, &next_state),
+            current,
+            &target.state,
+        )?;
+        let updated = transaction.execute(
+            "UPDATE RoutingItem SET RuleSet = ?1, RuleNum = ?2 WHERE Id = ?3",
+            params![next.rule_set, next.rule_num, profile.row.id],
+        )?;
         if updated != 1 {
             return Err(ProfileError::Conflict);
         }
         let state_changed = remembered != next_state;
-        if transition {
-            // The database mapping selects the correct settings if interrupted during commit.
-            let mut staged = remembered.clone();
-            staged.hot_transition = Some(Box::new(HotTransition {
-                mapping_before,
-                mapping_after: profile.row.custom_mapping.clone(),
-                next: next_state.clone(),
-            }));
-            self.save_profile_state(&installation, &profile, &staged)?;
-        } else if state_changed {
-            // A settings failure leaves the SQL transaction uncommitted.
-            self.save_profile_state(&installation, &profile, &next_state)?;
+        if state_changed {
+            self.save_profile_state(&installation, &profile.row.id, &next_state)?;
         }
         if let Err(error) = transaction.commit() {
-            if transition {
-                let _ = self.save_profile_state(&installation, &profile, &remembered);
-            } else if state_changed {
-                self.save_profile_state(&installation, &profile, &remembered)?;
+            if state_changed {
+                self.save_profile_state(&installation, &profile.row.id, &remembered)?;
             }
             return Err(error.into());
-        }
-        if transition {
-            // The staged settings are usable even if the final write is interrupted.
-            let _ = self.save_profile_state(&installation, &profile, &next_state);
         }
         Ok(snapshot)
     }
 
-    fn active_hot(
-        &self,
-        profile: &SelectedProfile,
-        rules: &StoredRules,
-        state: &SavedProfile,
-    ) -> Result<Option<ActiveHot>, ProfileError> {
-        self.load_hot_source(
-            profile.row.custom_mapping.as_deref(),
-            &rules.rule_set,
-            state,
-        )
+    fn migrate_legacy_hot(&self, installation: &Installation) -> Result<usize, ProfileError> {
+        let conn = installation.open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        for row in installation.rows(&conn)? {
+            if self.group_hot_managed(installation, &row.id, row.custom_mapping.as_deref())? {
+                return self.write_legacy_migration(installation).map_err(|source| {
+                    ProfileError::LegacyHotMigration {
+                        source: Box::new(source),
+                    }
+                });
+            }
+        }
+        Ok(0)
     }
 
-    fn load_hot_source(
+    fn write_legacy_migration(&self, installation: &Installation) -> Result<usize, ProfileError> {
+        if installation.read_only {
+            return Err(ProfileError::ReadOnly);
+        }
+        let mut conn = installation.open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if conn.is_readonly(MAIN_DB)? {
+            return Err(ProfileError::ReadOnly);
+        }
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut updates = Vec::new();
+        for row in installation.rows(&transaction)? {
+            if self.group_hot_managed(installation, &row.id, row.custom_mapping.as_deref())? {
+                updates.push(self.prepare_legacy_migration(installation, row)?);
+            }
+        }
+
+        for update in &updates {
+            let changed = transaction.execute(
+                "UPDATE RoutingItem SET RuleSet = ?1, RuleNum = ?2, CustomRulesetPath4Singbox = ?3 WHERE Id = ?4",
+                params![update.rules.rule_set, update.rules.rule_num, update.mapping_after, update.profile_id],
+            )?;
+            if changed != 1 {
+                return Err(ProfileError::Conflict);
+            }
+        }
+        let staged = updates.iter().try_for_each(|update| {
+            let mut state = update.before.clone();
+            state.hot_transition = Some(Box::new(HotTransition {
+                mapping_before: update.mapping_before.clone(),
+                mapping_after: update.mapping_after.clone(),
+                next: update.after.clone(),
+            }));
+            self.save_profile_state(installation, &update.profile_id, &state)
+        });
+        let committed = staged.and_then(|()| {
+            for update in &updates {
+                if read_if_present(&update.source_path)?.as_deref() != Some(&update.source_bytes) {
+                    return Err(ProfileError::Conflict);
+                }
+            }
+            transaction.commit().map_err(ProfileError::from)
+        });
+        if let Err(error) = committed {
+            for update in &updates {
+                let _ = self.save_profile_state(installation, &update.profile_id, &update.before);
+            }
+            return Err(error);
+        }
+        for update in &updates {
+            // The stored mapping resolves staged state after an interrupted final settings write.
+            let _ = self.save_profile_state(installation, &update.profile_id, &update.after);
+        }
+        Ok(updates.len())
+    }
+
+    fn prepare_legacy_migration(
         &self,
-        mapping: Option<&str>,
-        rule_set: &str,
-        state: &SavedProfile,
-    ) -> Result<Option<ActiveHot>, ProfileError> {
-        let Some(hot) = &state.hot_reload else {
-            return Ok(None);
-        };
-        let binding = state
+        installation: &Installation,
+        row: ProfileRow,
+    ) -> Result<LegacyHotUpdate, ProfileError> {
+        if row.locked {
+            return Err(ProfileError::ReadOnly);
+        }
+        let before = self.group_settings(installation, &row.id, row.custom_mapping.as_deref())?;
+        let hot = before
+            .hot_reload
+            .as_ref()
+            .ok_or(ProfileError::HotBindingChanged)?;
+        let target = resolve_target(&row.rules, &before)?;
+        let binding = target
+            .state
             .binding
             .as_ref()
             .ok_or(ProfileError::HotBindingChanged)?;
+        let paths = self.owned_hot_paths(row.custom_mapping.as_deref(), hot)?;
+        let source = read_if_present(&paths.source)?.ok_or(ProfileError::HotBindingChanged)?;
+        let entries = parse_ruleset(&source).map_err(StoreError::from)?;
+        let merged = disable_hot_rule(
+            &row.rules.rule_set,
+            &binding.target_rule,
+            &entries,
+            &before.tracking,
+            hot.layout.as_ref(),
+        )?;
+        let (rules, after) = merged_rules(merged)?;
+        if resolve_target(&rules, &after)?.state != after
+            || contains_legacy_hot_marker(&rules.rule_set)?
+        {
+            return Err(ProfileError::HotBindingChanged);
+        }
+        Ok(LegacyHotUpdate {
+            profile_id: row.id,
+            mapping_before: row.custom_mapping,
+            mapping_after: hot.previous_mapping.clone(),
+            before,
+            after,
+            rules,
+            source_path: paths.source,
+            source_bytes: source,
+        })
+    }
+
+    fn owned_hot_paths(
+        &self,
+        mapping: Option<&str>,
+        hot: &SavedHotReload,
+    ) -> Result<HotPaths, ProfileError> {
         let paths = HotPaths::new(&self.app_data, hot.generation);
         if mapping.map(Path::new) != Some(paths.mapping.as_path()) {
             return Err(ProfileError::HotBindingChanged);
         }
-        validate_hot_rule(rule_set, &binding.target_rule, hot.layout.as_ref())?;
-        let mapping_revision = paths.validate_mapping()?;
-        if !paths.source.is_file() {
-            return Err(ProfileError::HotBindingChanged);
-        }
-        let source = paths.store().load_list()?;
-        Ok(Some(ActiveHot {
-            paths,
-            source,
-            mapping_revision,
-        }))
-    }
-
-    fn revision(
-        &self,
-        installation: &Installation,
-        profile: &SelectedProfile,
-        rules: &StoredRules,
-        state: &SavedProfile,
-        hot: Option<&ActiveHot>,
-    ) -> String {
-        let base = installation.revision(profile, rules, state);
-        match hot {
-            Some(hot) => format!("{base}:{}:{}", hot.mapping_revision, hot.source.revision),
-            None => base,
-        }
+        Ok(paths)
     }
 
     fn get_profile_state(
@@ -596,11 +538,20 @@ impl V2raynProfile {
         installation: &Installation,
         profile: &SelectedProfile,
     ) -> Result<SavedProfile, ProfileError> {
-        self.group_settings(
+        let state = self.group_settings(
             installation,
             &profile.row.id,
             profile.row.custom_mapping.as_deref(),
-        )
+        )?;
+        if state.hot_reload.is_some()
+            || self.is_managed_mapping(profile.row.custom_mapping.as_deref())
+            || contains_legacy_hot_marker(&profile.row.rules.rule_set)?
+        {
+            return Err(ProfileError::LegacyHotMigration {
+                source: Box::new(ProfileError::HotBindingChanged),
+            });
+        }
+        Ok(state)
     }
 
     fn group_settings(
@@ -628,10 +579,7 @@ impl V2raynProfile {
         id: &str,
         mapping: Option<&str>,
     ) -> Result<bool, ProfileError> {
-        if mapping
-            .map(Path::new)
-            .is_some_and(|path| path.starts_with(self.app_data.join("v2rayn-hot-reload")))
-        {
+        if self.is_managed_mapping(mapping) {
             return Ok(true);
         }
         match self.group_settings(installation, id, mapping) {
@@ -639,6 +587,12 @@ impl V2raynProfile {
             Err(ProfileError::HotBindingChanged) => Ok(true),
             Err(error) => Err(error),
         }
+    }
+
+    fn is_managed_mapping(&self, mapping: Option<&str>) -> bool {
+        mapping
+            .map(Path::new)
+            .is_some_and(|path| path.starts_with(self.app_data.join("v2rayn-hot-reload")))
     }
 
     pub(crate) fn inline_group_hot_rules(
@@ -653,9 +607,9 @@ impl V2raynProfile {
             .hot_reload
             .as_ref()
             .ok_or(ProfileError::HotBindingChanged)?;
-        let source = self
-            .load_hot_source(mapping, rule_set, &state)?
-            .ok_or(ProfileError::HotBindingChanged)?;
+        let paths = self.owned_hot_paths(mapping, hot)?;
+        let source = read_if_present(&paths.source)?.ok_or(ProfileError::HotBindingChanged)?;
+        let entries = parse_ruleset(&source).map_err(StoreError::from)?;
         let binding = state
             .binding
             .as_ref()
@@ -668,7 +622,7 @@ impl V2raynProfile {
         let merged = inline_hot_rule(
             rule_set,
             &binding.target_rule,
-            &source.source.entries,
+            &entries,
             &state.tracking,
             hot.layout.as_ref(),
         )?;
@@ -678,13 +632,13 @@ impl V2raynProfile {
     fn save_profile_state(
         &self,
         installation: &Installation,
-        profile: &SelectedProfile,
+        profile_id: &str,
         state: &SavedProfile,
     ) -> Result<(), ProfileError> {
         save_profile_state(
             &self.app_data,
             &display_path(&installation.folder),
-            &profile.row.id,
+            profile_id,
             state,
         )
         .map_err(|error| io_error("保存 v2rayN 目标规则设置", error))
@@ -698,73 +652,33 @@ impl V2raynProfile {
         target: ProfileTarget,
         changed: bool,
     ) -> Result<ProfileSnapshot, ProfileError> {
-        let hot = self.active_hot(profile, rules, &target.state)?;
-        self.make_snapshot(installation, profile, rules, target, changed, hot)
-    }
-
-    fn make_snapshot(
-        &self,
-        installation: &Installation,
-        profile: &SelectedProfile,
-        rules: &StoredRules,
-        target: ProfileTarget,
-        changed: bool,
-        hot: Option<ActiveHot>,
-    ) -> Result<ProfileSnapshot, ProfileError> {
-        let revision = self.revision(installation, profile, rules, &target.state, hot.as_ref());
+        let revision = installation.revision(profile, rules, &target.state);
         let needs_target_selection = target.state.binding.is_none();
         let can_write = !installation.read_only && !profile.row.locked && !needs_target_selection;
         let selected = target.inspection.selected;
-        let supports_hot_reload = v2rayn_runtime::supports_hot_reload(&installation.folder);
-        let runtime_target = match &hot {
-            Some(hot) => RuntimeTarget::Hot {
-                path: &hot.paths.source,
-            },
-            None => RuntimeTarget::Direct {
+        let runtime_status = v2rayn_runtime::check(
+            &installation.folder,
+            profile.active,
+            RuntimeTarget::Direct {
                 rule_set: &rules.rule_set,
                 target: selected.as_ref(),
             },
+        );
+        let entries = match &selected {
+            Some(target_rule) => read_target_rule(&rules.rule_set, target_rule)?,
+            None => Vec::new(),
         };
-        let runtime_status =
-            v2rayn_runtime::check(&installation.folder, profile.active, runtime_target);
-        let sync_mode = if hot.is_some() {
-            SyncMode::HotReload
-        } else {
-            SyncMode::Inline
-        };
-        let (entries, can_restore) = match hot {
-            Some(hot) => (hot.source.entries, can_write && hot.source.can_restore),
-            None => (
-                match &selected {
-                    Some(target_rule) => read_target_rule(&rules.rule_set, target_rule)?,
-                    None => Vec::new(),
-                },
-                can_write
-                    && (changed
-                        || self
-                            .backup_path(&installation.backup_key(profile, rules, &target.state))
-                            .is_file()),
-            ),
-        };
-        let layout = target
-            .state
-            .hot_reload
-            .as_ref()
-            .and_then(|hot| hot.layout.as_ref());
-        let embeds_marker = sync_mode == SyncMode::HotReload && layout.is_none();
-        let mut candidates = target.inspection.candidates;
-        if let Some(layout) = layout {
-            let companion = TargetRuleRef::ById(layout.marker_id.clone());
-            candidates.retain(|candidate| candidate.target_rule != companion);
-        }
+        let can_restore = can_write
+            && (changed
+                || self
+                    .backup_path(&installation.backup_key(profile, rules, &target.state))
+                    .is_file());
         let (index, label, position, preserved_pattern_count) = match target.inspection.candidate {
             Some(candidate) => (
                 Some(candidate.index),
                 Some(candidate.label),
                 Some(candidate.position),
-                candidate
-                    .preserved_pattern_count
-                    .saturating_sub(usize::from(embeds_marker)),
+                candidate.preserved_pattern_count,
             ),
             None => (None, None, None, 0),
         };
@@ -787,10 +701,8 @@ impl V2raynProfile {
                 active: profile.active,
                 can_write,
                 runtime_status,
-                sync_mode,
-                can_enable_hot_reload: can_write
-                    && profile.row.supports_custom_mapping
-                    && supports_hot_reload,
+                sync_mode: SyncMode::Inline,
+                can_enable_hot_reload: false,
                 auto_restart,
                 runtime_notice: None,
                 target_rule: selected,
@@ -799,7 +711,7 @@ impl V2raynProfile {
                 target_rule_index: index,
                 target_rule_position: position,
                 needs_target_selection,
-                candidates,
+                candidates: target.inspection.candidates,
                 preserved_pattern_count,
                 other_importable_count: target.inspection.other_importable_count,
             },
@@ -859,7 +771,7 @@ impl Installation {
         Ok(conn)
     }
 
-    fn select(&self, conn: &Connection) -> Result<SelectedProfile, ProfileError> {
+    fn rows(&self, conn: &Connection) -> Result<Vec<ProfileRow>, ProfileError> {
         let columns = routing_columns(conn)?;
         let has_column = |name| {
             columns
@@ -887,7 +799,7 @@ impl Installation {
             "SELECT Id, Remarks, COALESCE(RuleSet, '[]'), RuleNum,\
              COALESCE(Enabled = 1, 1), COALESCE(Locked = 1, 0), {active}, {custom_mapping} FROM RoutingItem"
         ))?;
-        let mut profiles = statement
+        let profiles = statement
             .query_map([], |row| {
                 Ok(ProfileRow {
                     id: row.get(0)?,
@@ -900,11 +812,14 @@ impl Installation {
                     locked: row.get(5)?,
                     active: row.get(6)?,
                     custom_mapping: row.get(7)?,
-                    supports_custom_mapping,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        Ok(profiles)
+    }
 
+    fn select(&self, conn: &Connection) -> Result<SelectedProfile, ProfileError> {
+        let mut profiles = self.rows(conn)?;
         let mut active_profiles = profiles.iter().filter(|row| row.active);
         let marked_active = active_profiles.next().map(|row| row.id.clone());
         if active_profiles.next().is_some() {

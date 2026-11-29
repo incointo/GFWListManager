@@ -1,6 +1,6 @@
 use gfw_list_manager::domain::{Entry, MatchKind, PreviewOptions, preview_inputs};
 use gfw_list_manager::exchange::{ExportFormat, inspect_import_bytes, render_export};
-use gfw_list_manager::v2rayn_profile::{RuntimeStatus, SyncMode, V2raynProfile};
+use gfw_list_manager::v2rayn_profile::{ProfileError, RuntimeStatus, SyncMode, V2raynProfile};
 use gfw_list_manager::v2rayn_rules::{GfwPosition, TargetRuleRef};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -822,25 +822,103 @@ fn generated_config(installation: &Installation, config: &Value) -> PathBuf {
     path
 }
 
-fn set_mapping(installation: &Installation, mapping: &str) {
+fn set_mapping(installation: &Installation, id: &str, mapping: Option<&str>) {
     installation
         .connection
         .execute(
-            "UPDATE RoutingItem SET CustomRulesetPath4Singbox = ?1 WHERE Id = 'active'",
-            [mapping],
+            "UPDATE RoutingItem SET CustomRulesetPath4Singbox = ?1 WHERE Id = ?2",
+            params![mapping, id],
         )
         .unwrap();
 }
 
-fn stored_mapping(installation: &Installation) -> String {
+fn stored_mapping(installation: &Installation, id: &str) -> Option<String> {
     installation
         .connection
         .query_row(
-            "SELECT CustomRulesetPath4Singbox FROM RoutingItem WHERE Id = 'active'",
-            [],
+            "SELECT CustomRulesetPath4Singbox FROM RoutingItem WHERE Id = ?1",
+            [id],
             |row| row.get(0),
         )
         .unwrap()
+}
+
+fn legacy_settings(installation: &Installation) -> PathBuf {
+    installation.temp.path().join("app-data/v2rayn-folder.json")
+}
+
+fn seed_legacy_hot(
+    installation: &Installation,
+    id: &str,
+    target_id: &str,
+    entries: &[Entry],
+    companion_id: Option<&str>,
+) -> (PathBuf, PathBuf) {
+    let (raw, _) = installation.stored_rules(id);
+    let mut rows: Vec<Value> = serde_json::from_str(&raw).unwrap();
+    let index = rows
+        .iter()
+        .position(|rule| rule["Id"] == target_id)
+        .unwrap();
+    let layout = match companion_id {
+        Some(marker_id) => {
+            rows[index]["Domain"] = json!(["regexp:^protected"]);
+            rows.insert(
+                index + 1,
+                json!({
+                    "Id": marker_id, "Type": "field", "OutboundTag": "proxy",
+                    "Domain": ["geosite:personal-proxy"], "Enabled": true,
+                    "Remarks": "GFW 名单管理器（热重载）", "RuleType": 0
+                }),
+            );
+            Some(json!({"marker_id": marker_id, "domain_index":0}))
+        }
+        None => {
+            rows[index]["Domain"] = json!(["geosite:personal-proxy"]);
+            None
+        }
+    };
+    installation.replace_rules(id, &rows);
+
+    let generation = uuid::Uuid::new_v4();
+    let folder = installation.temp.path();
+    let directory = folder
+        .join("app-data/v2rayn-hot-reload")
+        .join(generation.simple().to_string());
+    fs::create_dir_all(&directory).unwrap();
+    let mapping = directory.join("v2rayn-rulesets.json");
+    let source = directory.join("personal-proxy.json");
+    fs::write(
+        &source,
+        render_export(entries, ExportFormat::SingBox).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &mapping,
+        serde_json::to_vec(&json!([{
+            "tag":"geosite-personal-proxy", "type":"local", "format":"source", "path":source
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    let previous_mapping = stored_mapping(installation, id);
+    set_mapping(installation, id, mapping.to_str());
+    let settings_file = legacy_settings(installation);
+    let mut settings = if settings_file.exists() {
+        serde_json::from_slice::<Value>(&fs::read(&settings_file).unwrap()).unwrap()
+    } else {
+        json!({"targets":[]})
+    };
+    let targets = settings["targets"].as_array_mut().unwrap();
+    targets.retain(|item| item["profile_id"] != id);
+    targets.push(json!({
+        "folder": folder,
+        "profile_id": id,
+        "target_rule": {"kind":"byId","value":target_id},
+        "hot_reload": {"generation":generation,"previous_mapping":previous_mapping,"layout":layout}
+    }));
+    fs::write(settings_file, serde_json::to_vec(&settings).unwrap()).unwrap();
+    (source, mapping)
 }
 
 #[test]
@@ -868,199 +946,256 @@ fn suffix_preview_supplies_the_expected_domains_to_v2rayn_sync() {
 }
 
 #[test]
-fn hot_mode_moves_the_selected_domains_and_edits_only_the_source_until_disabled() {
+fn legacy_hot_binding_is_migrated_before_a_later_xray_switch() {
     let installation = Installation::new();
-    installation.insert("active", MULTIPLE, true, false);
-    let original_mapping = r#"[{"tag":"geosite-other","type":"remote","format":"binary","url":"https://example.org/r.srs","extra":"preserve"}]"#;
-    let user_file = installation.temp.path().join("user-rulesets.json");
-    fs::write(&user_file, original_mapping).unwrap();
-    set_mapping(&installation, user_file.to_str().unwrap());
-    let generated = generated_config(
-        &installation,
-        &json!({
-            "route":{"rules":[{"domain":["two.example"],"outbound":"proxy"}],"rule_set":[]},
-            "dns":{"rules":[]}
-        }),
-    );
+    installation.insert("active", ORIGINAL, true, false);
     let manager = installation.manager();
     let before = manager.load().unwrap();
-    let target = TargetRuleRef::ById("second".into());
-    let selected = manager.select_target(&target, &before.revision).unwrap();
-    assert!(selected.connection.can_enable_hot_reload);
-    assert!(!selected.connection.auto_restart);
-
-    let hot = manager.set_hot_reload(true, &selected.revision).unwrap();
-    assert_eq!(hot.connection.sync_mode, SyncMode::HotReload);
-    assert_eq!(hot.connection.runtime_status, RuntimeStatus::Pending);
-    assert_eq!(hot.connection.target_rule.as_ref(), Some(&target));
-    assert_eq!(hot.connection.target_rule_index, Some(2));
-    assert_eq!(hot.entries, selected.entries);
-    assert!(!hot.can_restore);
-    let raw_hot = installation.stored_rules("active");
-    let rows: Vec<Value> = serde_json::from_str(&raw_hot.0).unwrap();
-    let original_rows: Vec<Value> = serde_json::from_str(MULTIPLE).unwrap();
-    assert_eq!(rows[..2], original_rows[..2]);
-    assert_eq!(rows[2]["Domain"], json!(["geosite:personal-proxy"]));
-    let mapping_path = PathBuf::from(stored_mapping(&installation));
-    assert_eq!(fs::read_to_string(&user_file).unwrap(), original_mapping);
-    let mapping_bytes = fs::read(&mapping_path).unwrap();
-    let mapping: Vec<Value> = serde_json::from_slice(&mapping_bytes).unwrap();
-    assert_eq!(
-        mapping[0],
-        serde_json::from_str::<Vec<Value>>(original_mapping).unwrap()[0]
-    );
-    let source = mapping[1]["path"].as_str().unwrap();
-
-    generated_config(
+    let latest = vec![
+        entry("latest.example"),
+        Entry {
+            host: "suffix.example".into(),
+            match_kind: MatchKind::Suffix,
+        },
+    ];
+    let (source, mapping) = seed_legacy_hot(&installation, "active", "personal", &latest, None);
+    let sing_box = generated_config(
         &installation,
-        &json!({
-            "route":{
-                "rule_set":[{"tag":"geosite-personal-proxy","type":"local","format":"source","path":source}],
-                "rules":[{"rule_set":["geosite-personal-proxy"],"outbound":"proxy"}]
-            },
-            "dns":{"rules":[{"rule_set":["geosite-personal-proxy"],"server":"remote"}]}
-        }),
+        &json!({"route":{"rules":[{"rule_set":["geosite-personal-proxy"],"outbound":"proxy"}]}}),
     );
-    let generated_bytes = fs::read(&generated).unwrap();
-    let mounted = manager.load().unwrap();
-    assert_eq!(mounted.connection.runtime_status, RuntimeStatus::Current);
-    assert_eq!(mounted.revision, hot.revision);
-    assert_eq!(
-        manager
-            .select_target(&TargetRuleRef::ById("first".into()), &mounted.revision)
-            .unwrap_err()
-            .code(),
-        "hot_target_locked"
+    let before_bytes = fs::read(&sing_box).unwrap();
+
+    let upgraded = manager.load().unwrap();
+    assert_eq!(upgraded.connection.sync_mode, SyncMode::Inline);
+    assert_eq!(upgraded.entries, latest);
+    assert!(!upgraded.connection.can_enable_hot_reload);
+    assert!(upgraded.connection.runtime_notice.is_some());
+    assert!(source.is_file());
+    assert!(mapping.is_file());
+    assert_eq!(fs::read(&sing_box).unwrap(), before_bytes);
+    assert!(
+        !installation
+            .stored_rules("active")
+            .0
+            .contains("geosite:personal-proxy")
     );
+    assert_eq!(stored_mapping(&installation, "active").as_deref(), Some(""));
     assert_eq!(
-        manager.list_other_imports(&mounted.revision).unwrap().len(),
-        1
-    );
-    let latest = vec![entry("new.example")];
-    let edited = manager.apply(&latest, &mounted.revision).unwrap();
-    assert_eq!(edited.entries, latest);
-    assert!(edited.can_restore);
-    assert_eq!(edited.connection.runtime_status, RuntimeStatus::Current);
-    assert_eq!(installation.stored_rules("active"), raw_hot);
-    assert_eq!(fs::read(&mapping_path).unwrap(), mapping_bytes);
-    assert_eq!(fs::read(&generated).unwrap(), generated_bytes);
-    assert_eq!(
-        manager.apply(&[], &mounted.revision).unwrap_err().code(),
+        manager.apply(&[], &before.revision).unwrap_err().code(),
         "conflict"
     );
 
-    let cleared = manager.apply(&[], &edited.revision).unwrap();
-    assert!(cleared.entries.is_empty());
-    let restored = manager.restore(&cleared.revision).unwrap();
-    assert_eq!(restored.entries, latest);
-    let inline = manager.set_hot_reload(false, &restored.revision).unwrap();
-    assert_eq!(inline.connection.sync_mode, SyncMode::Inline);
-    assert_eq!(inline.entries, latest);
-    assert_eq!(inline.connection.target_rule.as_ref(), Some(&target));
-    assert_eq!(stored_mapping(&installation), user_file.to_str().unwrap());
-    assert_eq!(fs::read(&generated).unwrap(), generated_bytes);
-    assert!(PathBuf::from(source).is_file());
-    assert_eq!(manager.load().unwrap().revision, inline.revision);
-    let rows: Vec<Value> = serde_json::from_str(&installation.stored_rules("active").0).unwrap();
-    assert_eq!(rows[..2], original_rows[..2]);
-    assert_eq!(rows[2]["Domain"], json!(["full:new.example"]));
+    generated_config(&installation, &json!({"routing":{"rules":[]}}));
+    let reopened = manager.load().unwrap();
+    assert_eq!(reopened.revision, upgraded.revision);
+    assert!(reopened.connection.runtime_notice.is_none());
+    assert_eq!(reopened.entries, latest);
+    let synced = manager
+        .apply(&[entry("online.example")], &reopened.revision)
+        .unwrap();
+    assert_eq!(synced.entries, vec![entry("online.example")]);
+    assert!(
+        !installation
+            .stored_rules("active")
+            .0
+            .contains("geosite:personal-proxy")
+    );
+    assert_eq!(manager.restore(&synced.revision).unwrap().entries, latest);
 }
 
 #[test]
-fn hot_mode_refuses_mapping_tag_collisions_and_external_rebinding() {
+#[ignore = "set GFW_TEST_XRAY to an installed v2rayN Xray executable"]
+fn installed_xray_loads_migrated_database_rules() {
+    let xray = PathBuf::from(std::env::var_os("GFW_TEST_XRAY").unwrap());
+    let assets = xray.parent().and_then(std::path::Path::parent).unwrap();
     let installation = Installation::new();
-    installation.insert("active", ANCHOR_ONLY, true, false);
-    generated_config(&installation, &json!({"route":{"rules":[]}}));
-    let manager = installation.manager();
-    let local_mapping = installation.temp.path().join("existing.json");
-    fs::write(
-        &local_mapping,
-        r#"[{"tag":"geosite-personal-proxy","path":"private.json"}]"#,
-    )
-    .unwrap();
-    set_mapping(&installation, local_mapping.to_str().unwrap());
-    let before = manager.load().unwrap();
-    assert_eq!(
-        manager
-            .set_hot_reload(true, &before.revision)
-            .unwrap_err()
-            .code(),
-        "hot_reload_tag_conflict"
+    installation.insert("active", ORIGINAL, true, false);
+    seed_legacy_hot(
+        &installation,
+        "active",
+        "personal",
+        &[entry("latest.example")],
+        None,
     );
-    assert_eq!(installation.stored_rules("active").0, ANCHOR_ONLY);
-    set_mapping(&installation, "");
-    let before = manager.load().unwrap();
-    let hot = manager.set_hot_reload(true, &before.revision).unwrap();
-    let inserted: Vec<Value> =
-        serde_json::from_str(&installation.stored_rules("active").0).unwrap();
-    assert_eq!(inserted[0]["Domain"], json!(["geosite:personal-proxy"]));
-    assert_eq!(inserted[1]["Domain"], json!(["geosite:gfw"]));
-    set_mapping(&installation, "unrelated.json");
-    assert_eq!(
-        manager
-            .apply(&[entry("new.example")], &hot.revision)
-            .unwrap_err()
-            .code(),
-        "conflict"
+
+    let check = || {
+        let stored: Vec<Value> =
+            serde_json::from_str(&installation.stored_rules("active").0).unwrap();
+        let rules: Vec<Value> = stored
+            .iter()
+            .filter(|rule| rule.get("Domain").is_some())
+            .map(|rule| {
+                json!({"type":"field","outboundTag":rule["OutboundTag"],"domain":rule["Domain"]})
+            })
+            .collect();
+        let path = installation.temp.path().join("xray-test.json");
+        let config = json!({
+            "outbounds":[{"protocol":"freedom","tag":"proxy"}],
+            "routing":{"domainStrategy":"AsIs","rules":rules}
+        });
+        fs::write(&path, config.to_string()).unwrap();
+        std::process::Command::new(&xray)
+            .args(["run", "-test", "-config"])
+            .arg(path)
+            .env("XRAY_LOCATION_ASSET", assets)
+            .current_dir(installation.temp.path())
+            .output()
+            .unwrap()
+    };
+
+    let before = check();
+    assert!(!before.status.success());
+    let failure = String::from_utf8_lossy(&before.stdout);
+    assert!(failure.contains("PERSONAL-PROXY") && failure.contains("geosite.dat"));
+    installation.manager().load().unwrap();
+    let after = check();
+    assert!(
+        after.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&after.stdout),
+        String::from_utf8_lossy(&after.stderr)
     );
-    assert_eq!(stored_mapping(&installation), "unrelated.json");
 }
 
 #[test]
-fn a_failed_hot_mode_commit_preserves_the_original_mapping_and_binding() {
+fn migrates_inactive_disabled_group_and_preserves_prior_mapping_and_protected_patterns() {
     let installation = Installation::new();
-    installation.insert("active", UNIQUE_IDLESS, true, false);
-    generated_config(&installation, &json!({"route":{"rules":[]}}));
+    installation.insert("active", ORIGINAL, true, false);
+    installation.insert("inactive", MULTIPLE, false, false);
+    installation
+        .connection
+        .execute(
+            "UPDATE RoutingItem SET Enabled = 0 WHERE Id = 'inactive'",
+            [],
+        )
+        .unwrap();
+    let prior = installation.temp.path().join("user-rulesets.json");
+    fs::write(&prior, "[{\"tag\":\"user-owned\"}]").unwrap();
+    set_mapping(&installation, "inactive", prior.to_str());
+    let (_, mapping) = seed_legacy_hot(
+        &installation,
+        "inactive",
+        "first",
+        &[],
+        Some("hot-companion"),
+    );
+    fs::remove_file(mapping).unwrap();
+    seed_legacy_hot(
+        &installation,
+        "active",
+        "personal",
+        &[entry("active.example")],
+        None,
+    );
+    generated_config(&installation, &json!({"routing":{"rules":[]}}));
+
+    let snapshot = installation.manager().load().unwrap();
+    assert_eq!(snapshot.entries, vec![entry("active.example")]);
+    assert!(
+        snapshot
+            .connection
+            .runtime_notice
+            .as_deref()
+            .unwrap()
+            .contains("2")
+    );
+    assert_eq!(
+        stored_mapping(&installation, "inactive").as_deref(),
+        prior.to_str()
+    );
+    assert_eq!(
+        fs::read_to_string(&prior).unwrap(),
+        "[{\"tag\":\"user-owned\"}]"
+    );
+    let (raw, count) = installation.stored_rules("inactive");
+    let migrated: Vec<Value> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(migrated[0]["Domain"], json!(["regexp:^protected"]));
+    assert_eq!(migrated[1]["Domain"], json!(["geosite:gfw"]));
+    assert_eq!(migrated[2]["Domain"], json!(["domain:two.example"]));
+    assert!(!raw.contains("geosite:personal-proxy"));
+    let flags: (i64, i64) = installation
+        .connection
+        .query_row(
+            "SELECT Enabled, IsActive FROM RoutingItem WHERE Id = 'inactive'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(flags, (0, 0));
+}
+
+#[test]
+fn changed_binding_or_missing_hot_source_does_not_discard_saved_entries() {
+    for source_missing in [false, true] {
+        let installation = Installation::new();
+        installation.insert("active", ORIGINAL, true, false);
+        let (source, _) = seed_legacy_hot(
+            &installation,
+            "active",
+            "personal",
+            &[entry("latest.example")],
+            None,
+        );
+        if source_missing {
+            fs::remove_file(source).unwrap();
+        } else {
+            set_mapping(&installation, "active", Some("unrelated.json"));
+        }
+        let settings = fs::read(legacy_settings(&installation)).unwrap();
+        let rules = installation.stored_rules("active");
+        let mapping = stored_mapping(&installation, "active");
+        let error = installation.manager().load().unwrap_err();
+        assert_eq!(error.code(), "legacy_hot_migration");
+        assert!(error.to_string().contains("旧版热重载"));
+        assert_eq!(fs::read(legacy_settings(&installation)).unwrap(), settings);
+        assert_eq!(installation.stored_rules("active"), rules);
+        assert_eq!(stored_mapping(&installation, "active"), mapping);
+    }
+}
+
+#[test]
+fn an_unowned_active_legacy_marker_is_left_intact_and_blocks_profile_load() {
+    let installation = Installation::new();
+    let rules = ORIGINAL.replace("full:old.example", "geosite:personal-proxy");
+    installation.insert("active", &rules, true, false);
+    let error = installation.manager().load().unwrap_err();
+    assert_eq!(error.code(), "legacy_hot_migration");
+    assert_eq!(installation.stored_rules("active").0, rules);
+    assert!(!legacy_settings(&installation).exists());
+}
+
+#[test]
+fn failed_migration_commit_keeps_old_rules_and_can_be_retried() {
+    let installation = Installation::new();
+    installation.insert("active", ORIGINAL, true, false);
+    seed_legacy_hot(
+        &installation,
+        "active",
+        "personal",
+        &[entry("latest.example")],
+        None,
+    );
+    let before = installation.stored_rules("active");
+    let mapping_before = stored_mapping(&installation, "active");
     let manager = installation.manager();
-    let initial = manager.load().unwrap();
 
     let reader = Connection::open(installation.database()).unwrap();
     reader
         .execute_batch("BEGIN; SELECT Id FROM RoutingItem;")
         .unwrap();
-    assert_eq!(
-        manager
-            .set_hot_reload(true, &initial.revision)
-            .unwrap_err()
-            .code(),
-        "busy"
-    );
+    let error = manager.load().unwrap_err();
+    assert!(matches!(
+        error,
+        ProfileError::LegacyHotMigration { source }
+            if matches!(*source, ProfileError::Busy)
+    ));
     reader.execute_batch("ROLLBACK").unwrap();
-    assert_eq!(stored_mapping(&installation), "");
-    assert_eq!(installation.stored_rules("active").0, UNIQUE_IDLESS);
-    let reopened = manager.load().unwrap();
-    assert_eq!(reopened.connection.sync_mode, SyncMode::Inline);
-    assert_eq!(reopened.revision, initial.revision);
-}
-
-#[test]
-fn hot_mode_moves_only_personal_domains_from_a_mixed_rule() {
-    let installation = Installation::new();
-    installation.insert("active", MULTIPLE, true, false);
-    generated_config(&installation, &json!({"route":{"rules":[]}}));
-    let manager = installation.manager();
-    let initial = manager.load().unwrap();
-    let target = TargetRuleRef::ById("first".into());
-    let selected = manager.select_target(&target, &initial.revision).unwrap();
-    let hot = manager.set_hot_reload(true, &selected.revision).unwrap();
-    assert_eq!(hot.connection.target_rule, Some(target));
-    assert_eq!(hot.connection.preserved_pattern_count, 1);
-    assert_eq!(
-        hot.connection.candidates.len(),
-        selected.connection.candidates.len()
-    );
-    let rows: Vec<Value> = serde_json::from_str(&installation.stored_rules("active").0).unwrap();
-    assert_eq!(rows[0]["Domain"], json!(["regexp:^first"]));
-    assert_eq!(rows[1]["Domain"], json!(["geosite:personal-proxy"]));
-    assert_eq!(rows[2]["Domain"], json!(["geosite:gfw"]));
-
-    let cleared = manager.apply(&[], &hot.revision).unwrap();
-    let inline = manager.set_hot_reload(false, &cleared.revision).unwrap();
-    let rows: Vec<Value> = serde_json::from_str(&installation.stored_rules("active").0).unwrap();
-    assert_eq!(rows[0]["Domain"], json!(["regexp:^first"]));
-    assert_eq!(rows[1]["Domain"], json!(["geosite:gfw"]));
-    assert!(inline.entries.is_empty());
-    assert_eq!(manager.load().unwrap().revision, inline.revision);
+    assert_eq!(installation.stored_rules("active"), before);
+    assert_eq!(stored_mapping(&installation, "active"), mapping_before);
+    let upgraded = manager.load().unwrap();
+    assert_eq!(upgraded.entries, vec![entry("latest.example")]);
+    assert_eq!(upgraded.connection.sync_mode, SyncMode::Inline);
 }
 
 #[test]
@@ -1112,7 +1247,7 @@ fn inspect_installed_v2rayn_read_only() {
 }
 
 #[test]
-fn file_backups_work_in_database_and_hot_reload_modes() {
+fn file_backups_work_for_initial_and_migrated_database_rules() {
     let opts = PreviewOptions {
         match_kind: MatchKind::Exact,
         strip_www: true,
@@ -1127,13 +1262,17 @@ fn file_backups_work_in_database_and_hot_reload_modes() {
         let installation = Installation::new();
         installation.insert("active", ORIGINAL, true, false);
         generated_config(&installation, &json!({"route":{"rules":[]}}));
+        if hot_reload {
+            seed_legacy_hot(
+                &installation,
+                "active",
+                "personal",
+                &[entry("old.example")],
+                None,
+            );
+        }
         let manager = installation.manager();
-        let current = manager.load().unwrap();
-        let initial = if hot_reload {
-            manager.set_hot_reload(true, &current.revision).unwrap()
-        } else {
-            current
-        };
+        let initial = manager.load().unwrap();
         let original = initial.entries.clone();
         let mut working = initial;
         for format in formats {

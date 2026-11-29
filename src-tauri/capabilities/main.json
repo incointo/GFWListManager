@@ -22,8 +22,6 @@
     "allow-apply-list",
     "allow-restore-previous",
     "allow-check-runtime-status",
-    "allow-enable-hot-reload",
-    "allow-disable-hot-reload",
     "allow-set-auto-restart",
     "allow-restart-v2rayn",
     "allow-initialize-binding",

@@ -17,8 +17,6 @@ fn main() {
         "apply_list",
         "restore_previous",
         "check_runtime_status",
-        "enable_hot_reload",
-        "disable_hot_reload",
         "set_auto_restart",
         "restart_v2rayn",
         "initialize_binding",

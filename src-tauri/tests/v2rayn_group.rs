@@ -1,10 +1,8 @@
-use gfw_list_manager::domain::{Entry, MatchKind};
 use gfw_list_manager::group_exchange::{GroupExportFormat, inspect_routing_group_bytes};
 use gfw_list_manager::v2rayn_group::{
     GroupError, GroupImportMode, GroupWriteOptions, RoutingGroups,
 };
-use gfw_list_manager::v2rayn_profile::V2raynProfile;
-use gfw_list_manager::v2rayn_rules::TargetRuleRef;
+use gfw_list_manager::v2rayn_rules::{TargetRuleRef, target_index_guard};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::fs;
@@ -61,10 +59,6 @@ impl Fixture {
         RoutingGroups::new(self.folder().to_owned(), self.app_data.clone())
     }
 
-    fn manager(&self) -> V2raynProfile {
-        V2raynProfile::new(self.folder().to_owned(), self.app_data.clone())
-    }
-
     fn add(&self, id: &str, name: &str, rules: &str, sort: i32, active: Option<i32>) {
         let count = serde_json::from_str::<Vec<Value>>(rules)
             .map_or(19, |rules| i32::try_from(rules.len()).unwrap());
@@ -85,6 +79,63 @@ impl Fixture {
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
     }
+
+    fn seed_legacy_hot(
+        &self,
+        id: &str,
+        rules: &str,
+        target: TargetRuleRef,
+        layout: Option<Value>,
+    ) -> PathBuf {
+        let generation = uuid::Uuid::new_v4();
+        let directory = self
+            .app_data
+            .join("v2rayn-hot-reload")
+            .join(generation.simple().to_string());
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("personal-proxy.json");
+        let mapping = directory.join("v2rayn-rulesets.json");
+        fs::write(
+            &mapping,
+            json!([{
+                "tag": "geosite-personal-proxy", "type": "local",
+                "format": "source", "path": source
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let guard = target_index_guard(rules, &target).unwrap();
+        let count = serde_json::from_str::<Vec<Value>>(rules).unwrap().len();
+        self.connection()
+            .execute(
+                "UPDATE RoutingItem SET RuleSet=?1, RuleNum=?2, CustomRulesetPath4Singbox=?3 WHERE Id=?4",
+                params![rules, i64::try_from(count).unwrap(), mapping.to_str().unwrap(), id],
+            )
+            .unwrap();
+        fs::write(
+            self.app_data.join("v2rayn-folder.json"),
+            json!({
+                "folder": self.folder(),
+                "targets": [{
+                    "folder": self.folder(), "profile_id": id, "target_rule": target,
+                    "index_guard": guard,
+                    "hot_reload": {"generation": generation, "previous_mapping": null, "layout": layout}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_legacy_domains(&source, "original.example");
+        source
+    }
+}
+
+fn write_legacy_domains(path: &Path, host: &str) {
+    fs::write(
+        path,
+        json!({"version":3,"rules":[{"domain":[host]}]}).to_string(),
+    )
+    .unwrap();
 }
 
 fn create(name: &str, make_active: bool) -> GroupWriteOptions {
@@ -105,6 +156,43 @@ fn overwrite(id: &str) -> GroupWriteOptions {
         domain_strategy: None,
         make_active: false,
     }
+}
+
+#[test]
+fn importing_shared_legacy_hot_marker_leaves_routes_untouched() {
+    let fixture = Fixture::new();
+    fixture.add("gfw", "GFW", GFW, 0, Some(1));
+    let groups = fixture.groups();
+    let before = fixture.snapshot();
+    let revision = groups.list().unwrap().groups_revision;
+    let inspection = inspect_routing_group_bytes(
+        br#"[{"OutboundTag":"proxy","Domain":["geosite:PERSONAL-PROXY"]}]"#,
+    )
+    .unwrap();
+    for options in [create("Legacy hot", true), overwrite("gfw")] {
+        let error = groups.import(&inspection, &options, &revision).unwrap_err();
+        assert_eq!(error.code(), "legacy_hot_marker");
+        assert_eq!(fixture.snapshot(), before);
+    }
+}
+
+#[test]
+fn undo_cannot_reinstall_a_shared_legacy_hot_marker() {
+    let fixture = Fixture::new();
+    let old = r#"[{"OutboundTag":"proxy","Domain":["geosite:personal-proxy"]}]"#;
+    fixture.add("legacy", "Legacy hot", old, 0, Some(1));
+    let groups = fixture.groups();
+    let current = groups.list().unwrap();
+    let replacement = inspect_routing_group_bytes(NATIVE).unwrap();
+    groups
+        .import(&replacement, &overwrite("legacy"), &current.groups_revision)
+        .unwrap();
+    let fixed = fixture.snapshot();
+    let current = groups.list().unwrap();
+    assert!(!current.can_undo);
+    let error = groups.undo(&current.groups_revision).unwrap_err();
+    assert_eq!(error.code(), "legacy_hot_marker");
+    assert_eq!(fixture.snapshot(), fixed);
 }
 
 #[test]
@@ -255,31 +343,17 @@ fn list_and_export_inlines_inactive_hot_group_and_protects_overwrites() {
     fixture.add("white", "锁定", WHITELIST, 2, Some(0));
     fixture
         .connection()
-        .execute_batch(
-            "UPDATE RoutingItem SET CustomRulesetPath4Singbox = NULL WHERE Id = 'gfw';
-         UPDATE RoutingItem SET Locked = 1 WHERE Id = 'white'",
-        )
+        .execute("UPDATE RoutingItem SET Locked = 1 WHERE Id = 'white'", [])
         .unwrap();
-    fs::create_dir_all(fixture.folder().join("binConfigs")).unwrap();
-    fs::write(
-        fixture.folder().join("binConfigs/config.json"),
-        r#"{"route":{"rules":[]}}"#,
-    )
-    .unwrap();
-    let profile = fixture.manager();
-    let before = profile.load().unwrap();
-    let mounted = profile.set_hot_reload(true, &before.revision).unwrap();
+    let source = fixture.seed_legacy_hot(
+        "gfw",
+        &GFW.replace("domain:personal.test", "geosite:personal-proxy"),
+        TargetRuleRef::ById("personal".into()),
+        None,
+    );
     let manager = fixture.groups();
     let first_catalog = manager.list().unwrap();
-    profile
-        .apply(
-            &[Entry {
-                host: "portable.example".into(),
-                match_kind: MatchKind::Exact,
-            }],
-            &mounted.revision,
-        )
-        .unwrap();
+    write_legacy_domains(&source, "portable.example");
     assert!(matches!(
         manager.export(
             "gfw",
@@ -430,34 +504,17 @@ fn idless_hot_target_exports_reproducibly_without_synthesizing_rule_ids() {
         0,
         Some(1),
     );
-    fixture
-        .connection()
-        .execute(
-            "UPDATE RoutingItem SET CustomRulesetPath4Singbox = NULL",
-            [],
-        )
-        .unwrap();
-    fs::create_dir_all(fixture.folder().join("binConfigs")).unwrap();
-    fs::write(
-        fixture.folder().join("binConfigs/config.json"),
-        r#"{"route":{"rules":[]}}"#,
-    )
-    .unwrap();
-    let profile = fixture.manager();
-    let before = profile.load().unwrap();
-    let selected = profile
-        .select_target(&TargetRuleRef::ByIndex(0), &before.revision)
-        .unwrap();
-    let mounted = profile.set_hot_reload(true, &selected.revision).unwrap();
-    profile
-        .apply(
-            &[Entry {
-                host: "portable.example".into(),
-                match_kind: MatchKind::Exact,
-            }],
-            &mounted.revision,
-        )
-        .unwrap();
+    let source = fixture.seed_legacy_hot(
+        "gfw",
+        r#"[
+            {"OutboundTag":"proxy","Domain":["regexp:legacy"]},
+            {"Id":"marker","Enabled":true,"Type":"field","OutboundTag":"proxy","Domain":["geosite:personal-proxy"]},
+            {"Id":"anchor","OutboundTag":"proxy","Domain":["geosite:gfw"]}
+        ]"#,
+        TargetRuleRef::ByIndex(0),
+        Some(json!({"marker_id":"marker","domain_index":1})),
+    );
+    write_legacy_domains(&source, "portable.example");
     let groups = fixture.groups();
     let listed = groups.list().unwrap();
     let first = groups

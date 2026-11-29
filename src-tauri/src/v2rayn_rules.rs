@@ -14,6 +14,7 @@ use crate::domain::{
 
 const MANAGED_REMARKS: &str = "GFW 名单管理器";
 const HOT_MARKER: &str = "geosite:personal-proxy";
+#[cfg(test)]
 const HOT_REMARKS: &str = "GFW 名单管理器（热重载）";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Hash)]
@@ -91,7 +92,8 @@ pub(crate) struct HotRuleLayout {
     domain_index: usize,
 }
 
-pub(crate) struct HotRuleMerge {
+#[cfg(test)]
+struct HotRuleMerge {
     pub rule: TargetRuleMerge,
     pub layout: Option<HotRuleLayout>,
 }
@@ -195,7 +197,8 @@ pub fn merge_target_rule(
     )
 }
 
-pub(crate) fn enable_hot_rule(
+#[cfg(test)]
+fn enable_hot_rule(
     raw: &str,
     target: &TargetRuleRef,
     tracking: &RuleTracking,
@@ -327,7 +330,8 @@ fn replace_hot_rule(
     })
 }
 
-pub(crate) fn validate_hot_rule(
+#[cfg(test)]
+fn validate_hot_rule(
     raw: &str,
     target: &TargetRuleRef,
     layout: Option<&HotRuleLayout>,
@@ -381,6 +385,11 @@ fn hot_markers(rows: &[Value]) -> impl Iterator<Item = (usize, &str)> {
             .filter(|pattern| pattern.trim().eq_ignore_ascii_case(HOT_MARKER))
             .map(move |pattern| (index, pattern))
     })
+}
+
+pub(crate) fn contains_legacy_hot_marker(raw: &str) -> Result<bool, RulesError> {
+    let rows = parse_rows(raw)?;
+    Ok(hot_markers(&rows).next().is_some())
 }
 
 fn validate_entries(entries: &[Entry]) -> Result<(), RulesError> {
