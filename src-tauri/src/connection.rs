@@ -1,4 +1,4 @@
-use crate::v2rayn_rules::{RuleTracking, TargetRuleRef};
+use crate::v2rayn_rules::{HotRuleLayout, RuleTracking, TargetRuleRef};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -15,6 +15,8 @@ struct Settings {
     folder: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     targets: Vec<ProfileTarget>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    auto_restart_folders: Vec<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -38,6 +40,44 @@ pub(crate) struct SavedProfile {
     #[serde(flatten)]
     pub binding: Option<SavedTarget>,
     pub tracking: RuleTracking,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hot_reload: Option<SavedHotReload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hot_transition: Option<Box<HotTransition>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct SavedHotReload {
+    pub generation: uuid::Uuid,
+    pub previous_mapping: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<HotRuleLayout>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct HotTransition {
+    pub mapping_before: Option<String>,
+    pub mapping_after: Option<String>,
+    pub next: SavedProfile,
+}
+
+pub(crate) fn auto_restart(data_dir: &Path, folder: &Path) -> io::Result<bool> {
+    Ok(read_settings(data_dir)?
+        .auto_restart_folders
+        .iter()
+        .any(|saved| saved == folder))
+}
+
+pub(crate) fn set_auto_restart(data_dir: &Path, folder: &Path, enabled: bool) -> io::Result<()> {
+    let _guard = lock_settings()?;
+    let mut settings = read_settings(data_dir)?;
+    settings
+        .auto_restart_folders
+        .retain(|saved| saved != folder);
+    if enabled {
+        settings.auto_restart_folders.push(folder.to_owned());
+    }
+    write_settings(data_dir, &settings)
 }
 
 pub(crate) fn get_profile_state(
@@ -118,7 +158,10 @@ fn read_settings(data_dir: &Path) -> io::Result<Settings> {
 
 fn write_settings(data_dir: &Path, settings: &Settings) -> io::Result<()> {
     let destination = data_dir.join(SETTINGS_FILE);
-    if settings.folder.is_none() && settings.targets.is_empty() {
+    if settings.folder.is_none()
+        && settings.targets.is_empty()
+        && settings.auto_restart_folders.is_empty()
+    {
         return match fs::remove_file(destination) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,

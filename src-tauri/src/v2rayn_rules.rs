@@ -13,6 +13,8 @@ use crate::domain::{
 };
 
 const MANAGED_REMARKS: &str = "GFW 名单管理器";
+const HOT_MARKER: &str = "geosite:personal-proxy";
+const HOT_REMARKS: &str = "GFW 名单管理器（热重载）";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Hash)]
 #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
@@ -81,6 +83,17 @@ pub struct TargetRuleMerge {
     pub rule_num: usize,
     pub target_rule: TargetRuleRef,
     pub tracking: RuleTracking,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct HotRuleLayout {
+    pub marker_id: String,
+    domain_index: usize,
+}
+
+pub(crate) struct HotRuleMerge {
+    pub rule: TargetRuleMerge,
+    pub layout: Option<HotRuleLayout>,
 }
 
 pub fn inspect_rules(
@@ -172,14 +185,223 @@ pub fn merge_target_rule(
     entries: &[Entry],
     tracking: &RuleTracking,
 ) -> Result<TargetRuleMerge, RulesError> {
-    let mut rows = parse_rows(raw)?;
-    let anchor = gfw_anchor(&rows)?;
+    validate_entries(entries)?;
+    merge_rule_domains(
+        raw,
+        target,
+        tracking,
+        RowIdentity::AssignMissing,
+        |domains| merge_domains(domains, entries),
+    )
+}
+
+pub(crate) fn enable_hot_rule(
+    raw: &str,
+    target: &TargetRuleRef,
+    tracking: &RuleTracking,
+) -> Result<HotRuleMerge, RulesError> {
+    let rows = parse_rows(raw)?;
+    if hot_markers(&rows).next().is_some() {
+        return Err(RulesError::HotTagCollision);
+    }
+    let index = resolve_target(&rows, target, tracking.is_auto_disabled(target))?;
+    let protected = index
+        .and_then(|index| profile_domains(&rows[index], true).map(|domains| (index, domains)))
+        .filter(|(_, domains)| {
+            domains
+                .iter()
+                .any(|pattern| convert_pattern(pattern).is_err())
+        });
+    let Some((index, domains)) = protected else {
+        let rule = merge_rule_domains(raw, target, tracking, RowIdentity::AssignMissing, |_| {
+            vec![json!(HOT_MARKER)]
+        })?;
+        return Ok(HotRuleMerge { rule, layout: None });
+    };
+    let domain_index = domains
+        .iter()
+        .position(|domain| convert_pattern(domain).is_ok())
+        .unwrap_or(domains.len());
+    // An empty sing-box ruleset can mask other matchers in the same rule.
+    let mut rule = merge_rule_domains(
+        raw,
+        target,
+        tracking,
+        RowIdentity::AssignMissing,
+        |domains| {
+            domains
+                .iter()
+                .filter(|pattern| convert_pattern(pattern).is_err())
+                .cloned()
+                .collect()
+        },
+    )?;
+    let marker_id = fresh_id(&parse_rows(&rule.rule_set)?);
+    let mut output = preserve_rows(&rule.rule_set)?;
+    output.insert(
+        index + 1,
+        serialize_row(&json!({
+            "Id": marker_id,
+            "Type": "field",
+            "OutboundTag": "proxy",
+            "Domain": [HOT_MARKER],
+            "Enabled": true,
+            "Remarks": HOT_REMARKS,
+            "RuleType": 0,
+        }))?,
+    );
+    rule.rule_num = output.len();
+    rule.rule_set = serde_json::to_string(&output).map_err(|_| RulesError::InvalidJson)?;
+    Ok(HotRuleMerge {
+        rule,
+        layout: Some(HotRuleLayout {
+            marker_id,
+            domain_index,
+        }),
+    })
+}
+
+pub(crate) fn disable_hot_rule(
+    raw: &str,
+    target: &TargetRuleRef,
+    entries: &[Entry],
+    tracking: &RuleTracking,
+    layout: Option<&HotRuleLayout>,
+) -> Result<TargetRuleMerge, RulesError> {
+    replace_hot_rule(
+        raw,
+        target,
+        entries,
+        tracking,
+        layout,
+        RowIdentity::AssignMissing,
+    )
+}
+
+pub(crate) fn inline_hot_rule(
+    raw: &str,
+    target: &TargetRuleRef,
+    entries: &[Entry],
+    tracking: &RuleTracking,
+    layout: Option<&HotRuleLayout>,
+) -> Result<TargetRuleMerge, RulesError> {
+    replace_hot_rule(
+        raw,
+        target,
+        entries,
+        tracking,
+        layout,
+        RowIdentity::Preserve,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum RowIdentity {
+    AssignMissing,
+    Preserve,
+}
+
+fn replace_hot_rule(
+    raw: &str,
+    target: &TargetRuleRef,
+    entries: &[Entry],
+    tracking: &RuleTracking,
+    layout: Option<&HotRuleLayout>,
+    identity: RowIdentity,
+) -> Result<TargetRuleMerge, RulesError> {
+    let marker_index = validated_hot_marker(raw, target, layout)?;
+    validate_entries(entries)?;
+    let Some(layout) = layout else {
+        return merge_rule_domains(raw, target, tracking, identity, |_| {
+            merge_domains(&[], entries)
+        });
+    };
+    let mut output = preserve_rows(raw)?;
+    output.remove(marker_index);
+    let restored = serde_json::to_string(&output).map_err(|_| RulesError::InvalidJson)?;
+    merge_rule_domains(&restored, target, tracking, identity, |domains| {
+        let mut domains = domains.to_vec();
+        let index = layout.domain_index.min(domains.len());
+        domains.splice(index..index, merge_domains(&[], entries));
+        domains
+    })
+}
+
+pub(crate) fn validate_hot_rule(
+    raw: &str,
+    target: &TargetRuleRef,
+    layout: Option<&HotRuleLayout>,
+) -> Result<(), RulesError> {
+    validated_hot_marker(raw, target, layout).map(|_| ())
+}
+
+fn validated_hot_marker(
+    raw: &str,
+    target: &TargetRuleRef,
+    layout: Option<&HotRuleLayout>,
+) -> Result<usize, RulesError> {
+    let rows = parse_rows(raw)?;
+    let index = resolve_target(&rows, target, false)?.ok_or(RulesError::InvalidHotRule)?;
+    let marker_index = if let Some(layout) = layout {
+        let marker = TargetRuleRef::ById(layout.marker_id.clone());
+        let marker_index =
+            resolve_target(&rows, &marker, false)?.ok_or(RulesError::InvalidHotRule)?;
+        let domains = profile_domains(&rows[index], false).expect("resolved protected rule");
+        if marker_index != index + 1
+            || domains
+                .iter()
+                .any(|pattern| convert_pattern(pattern).is_ok())
+        {
+            return Err(RulesError::InvalidHotRule);
+        }
+        marker_index
+    } else {
+        index
+    };
+    let mut markers = hot_markers(&rows);
+    if markers.next() != Some((marker_index, HOT_MARKER)) || markers.next().is_some() {
+        return Err(RulesError::InvalidHotRule);
+    }
+    let domains = profile_domains(&rows[marker_index], false).expect("resolved hot rule");
+    if !matches!(domains, [marker] if marker.as_str() == Some(HOT_MARKER)) {
+        return Err(RulesError::InvalidHotRule);
+    }
+    Ok(marker_index)
+}
+
+fn hot_markers(rows: &[Value]) -> impl Iterator<Item = (usize, &str)> {
+    rows.iter().enumerate().flat_map(|(index, row)| {
+        row.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("Domain"))
+            .filter_map(|(_, value)| value.as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|pattern| pattern.trim().eq_ignore_ascii_case(HOT_MARKER))
+            .map(move |pattern| (index, pattern))
+    })
+}
+
+fn validate_entries(entries: &[Entry]) -> Result<(), RulesError> {
     if entries
         .iter()
         .any(|entry| normalize_domain(&entry.host).as_deref() != Ok(entry.host.as_str()))
     {
         return Err(RulesError::InvalidEntry);
     }
+    Ok(())
+}
+
+fn merge_rule_domains(
+    raw: &str,
+    target: &TargetRuleRef,
+    tracking: &RuleTracking,
+    identity: RowIdentity,
+    next_domains: impl FnOnce(&[Value]) -> Vec<Value>,
+) -> Result<TargetRuleMerge, RulesError> {
+    let mut rows = parse_rows(raw)?;
+    let anchor = gfw_anchor(&rows)?;
 
     let unchanged = |rule_num| TargetRuleMerge {
         rule_set: raw.to_owned(),
@@ -187,15 +409,15 @@ pub fn merge_target_rule(
         target_rule: target.clone(),
         tracking: tracking.clone(),
     };
-    if entries.is_empty() && *target == TargetRuleRef::CreateManaged {
-        return Ok(unchanged(rows.len()));
-    }
-    let index = resolve_target(&rows, target, tracking.is_auto_disabled(target))?;
+    let index = match target {
+        TargetRuleRef::CreateManaged => None,
+        _ => resolve_target(&rows, target, tracking.is_auto_disabled(target))?,
+    };
     let mut output;
     let mut next_tracking = tracking.clone();
     let target_rule = if let Some(index) = index {
         let current_domains = profile_domains(&rows[index], true).expect("resolved target rule");
-        let domains = merge_domains(current_domains, entries);
+        let domains = next_domains(current_domains);
         let enabled = !domains.is_empty();
         let enabled_changed = enabled != is_enabled(&rows[index]);
         if domains == current_domains && !enabled_changed {
@@ -212,7 +434,9 @@ pub fn merge_target_rule(
             next_tracking.auto_disabled.remove(id);
             TargetRuleRef::CreateManaged
         } else {
-            let rule_ref = if matches!(target, TargetRuleRef::ByIndex(_)) {
+            let rule_ref = if matches!(target, TargetRuleRef::ByIndex(_))
+                && matches!(identity, RowIdentity::AssignMissing)
+            {
                 let id = fresh_id(&rows);
                 set_field(&mut rows[index], "Id", Value::String(id.clone()));
                 TargetRuleRef::ById(id)
@@ -234,6 +458,11 @@ pub fn merge_target_rule(
             rule_ref
         }
     } else {
+        let domains = next_domains(&[]);
+        if domains.is_empty() {
+            return Ok(unchanged(rows.len()));
+        }
+        resolve_target(&rows, target, false)?;
         let id = fresh_id(&rows);
         output = preserve_rows(raw)?;
         output.insert(
@@ -242,7 +471,7 @@ pub fn merge_target_rule(
                 "Id": id,
                 "Type": "field",
                 "OutboundTag": "proxy",
-                "Domain": merge_domains(&[], entries),
+                "Domain": domains,
                 "Enabled": true,
                 "Remarks": MANAGED_REMARKS,
                 "RuleType": 0,
@@ -332,6 +561,10 @@ pub enum RulesError {
     InvalidTarget,
     #[error("当前方案已有「{MANAGED_REMARKS}」专属规则。请选择已有规则。")]
     ManagedAlreadyExists,
+    #[error("当前方案已有 geosite:personal-proxy 规则，无法接管该标签。")]
+    HotTagCollision,
+    #[error("已绑定的热重载规则被更改。请在 v2rayN 检查 geosite:personal-proxy 的位置和内容。")]
+    InvalidHotRule,
 }
 
 pub fn has_gfw_tag(raw: &str) -> Result<bool, RulesError> {
@@ -668,6 +901,108 @@ mod tests {
 
     fn validate(raw: &str, target: &TargetRuleRef) -> Result<(), RulesError> {
         validate_target_selection(raw, target, &RuleTracking::default())
+    }
+
+    #[test]
+    fn hot_reload_keeps_protected_matchers_in_their_own_row_and_restores_latest_entries() {
+        let other =
+            r#"{ "Id": "other", "OutboundTag": "direct", "Domain": ["full:other.example"] }"#;
+        let selected = r#"{"Id":"selected","OutboundTag":"proxy","Domain":["regexp:^login","full:old.example","geosite:cn","domain:sub.example"]}"#;
+        let raw = format!("[{other},{GFW},{selected},{other}]");
+        let target = TargetRuleRef::ById("selected".into());
+        let hot = enable_hot_rule(&raw, &target, &RuleTracking::default()).unwrap();
+        assert_eq!(hot.rule.rule_num, 5);
+        assert_eq!(hot.rule.target_rule, target);
+        assert!(hot.rule.rule_set.contains(other));
+        assert!(hot.rule.rule_set.contains(GFW));
+        let rows = parse_rows(&hot.rule.rule_set).unwrap();
+        assert_eq!(rows[2]["Domain"], json!(["regexp:^login", "geosite:cn"]));
+        assert_eq!(rows[3]["Domain"], json!([HOT_MARKER]));
+        assert_eq!(rows[4]["Id"], "other");
+        validate_hot_rule(&hot.rule.rule_set, &target, hot.layout.as_ref()).unwrap();
+
+        let mut moved = rows;
+        moved.swap(3, 4);
+        assert!(
+            validate_hot_rule(
+                &serde_json::to_string(&moved).unwrap(),
+                &target,
+                hot.layout.as_ref()
+            )
+            .is_err()
+        );
+
+        let inline = disable_hot_rule(
+            &hot.rule.rule_set,
+            &target,
+            &[entry("new.example", Suffix)],
+            &hot.rule.tracking,
+            hot.layout.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(inline.target_rule, target);
+        assert!(inline.rule_set.contains(other));
+        assert!(inline.rule_set.contains(GFW));
+        assert_eq!(
+            parse_rows(&inline.rule_set).unwrap()[2]["Domain"],
+            json!(["regexp:^login", "domain:new.example", "geosite:cn"])
+        );
+    }
+
+    #[test]
+    fn an_empty_hot_rule_is_mounted_before_gfw_and_removed_when_disabled() {
+        let raw = format!("[{GFW}]");
+        let hot = enable_hot_rule(
+            &raw,
+            &TargetRuleRef::CreateManaged,
+            &RuleTracking::default(),
+        )
+        .unwrap();
+        assert!(hot.layout.is_none());
+        let rows = parse_rows(&hot.rule.rule_set).unwrap();
+        assert_eq!(rows[0]["Domain"], json!(["geosite:personal-proxy"]));
+        assert_eq!(rows[0]["Enabled"], true);
+        assert_eq!(rows[0]["RuleType"], 0);
+        assert_eq!(rows[0]["OutboundTag"], "proxy");
+        assert_eq!(rows[1]["Domain"], json!(["geosite:gfw"]));
+        let inline = disable_hot_rule(
+            &hot.rule.rule_set,
+            &hot.rule.target_rule,
+            &[],
+            &hot.rule.tracking,
+            None,
+        )
+        .unwrap();
+        assert_eq!(inline.target_rule, TargetRuleRef::CreateManaged);
+        assert_eq!(inline.rule_set, raw);
+    }
+
+    #[test]
+    fn rejects_marker_collisions_and_a_moved_or_modified_hot_rule() {
+        let target = TargetRuleRef::ById("chosen".into());
+        let baseline = r#"{"Id":"chosen","OutboundTag":"proxy","Domain":["full:old.example"]}"#;
+        let colliding =
+            r#"{"Enabled":false,"OutboundTag":"direct","Domain":["geosite:personal-proxy"]}"#;
+        assert!(matches!(
+            enable_hot_rule(
+                &format!("[{GFW},{baseline},{colliding}]"),
+                &target,
+                &RuleTracking::default()
+            ),
+            Err(RulesError::HotTagCollision)
+        ));
+        for invalid in [
+            format!("[{GFW},{baseline},{colliding}]"),
+            format!(
+                "[{GFW},{}]",
+                baseline.replace(
+                    "full:old.example",
+                    "geosite:personal-proxy\",\"full:new.example"
+                )
+            ),
+        ] {
+            assert!(validate_hot_rule(&invalid, &target, None).is_err());
+        }
     }
 
     #[test]

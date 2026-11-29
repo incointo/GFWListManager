@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const SOURCE_VERSION: u32 = 3;
-const PERSONAL_TAG: &str = "geosite-personal-proxy";
+pub(crate) const PERSONAL_TAG: &str = "geosite-personal-proxy";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuleError {
@@ -81,7 +81,7 @@ pub(crate) fn parse_ruleset(bytes: &[u8]) -> Result<Vec<Entry>, RuleError> {
     canonical_entries(entries)
 }
 
-fn canonical_entries(mut entries: Vec<Entry>) -> Result<Vec<Entry>, RuleError> {
+pub(crate) fn canonical_entries(mut entries: Vec<Entry>) -> Result<Vec<Entry>, RuleError> {
     for entry in &entries {
         let normalized = normalize_domain(&entry.host).map_err(|error| RuleError::InvalidHost {
             host: entry.host.clone(),

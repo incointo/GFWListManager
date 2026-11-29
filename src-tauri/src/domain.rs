@@ -41,6 +41,31 @@ pub struct LineError {
 pub struct BatchPreview {
     pub entries: Vec<Entry>,
     pub errors: Vec<LineError>,
+    pub adjustments: Vec<DomainAdjustment>,
+    pub suggestions: Vec<RootSuggestion>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewOptions {
+    pub match_kind: MatchKind,
+    pub strip_www: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainAdjustment {
+    pub line: usize,
+    pub original_host: String,
+    pub normalized_host: String,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootSuggestion {
+    pub line: usize,
+    pub original_host: String,
+    pub suggested_root: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -132,25 +157,64 @@ pub fn normalize_domain(input: &str) -> Result<String, InputError> {
     Ok(host)
 }
 
-pub fn preview_inputs(input: &str, match_kind: MatchKind) -> BatchPreview {
+pub fn preview_inputs(input: &str, options: PreviewOptions) -> BatchPreview {
     let mut preview = BatchPreview::default();
     let mut seen = HashSet::new();
-    for (index, line) in input.lines().enumerate() {
-        if line.trim().is_empty() {
+    for (index, input_line) in input.lines().enumerate() {
+        if input_line.trim().is_empty() {
             continue;
         }
-        match normalize_domain(line) {
-            Ok(host) if seen.insert(host.clone()) => {
-                preview.entries.push(Entry { host, match_kind })
-            }
+        let line = index + 1;
+        match preview_input_line(input_line, line, options, &mut preview) {
+            Ok(entry) if seen.insert(entry.clone()) => preview.entries.push(entry),
             Ok(_) => {}
             Err(error) => preview.errors.push(LineError {
-                line: index + 1,
+                line,
                 message: error.to_string(),
             }),
         }
     }
     preview
+}
+
+pub(crate) fn preview_input_line(
+    input: &str,
+    line: usize,
+    options: PreviewOptions,
+    preview: &mut BatchPreview,
+) -> Result<Entry, InputError> {
+    let mut host = normalize_domain(input)?;
+    if options.match_kind == MatchKind::Suffix {
+        if let Some(rest) = host.strip_prefix("www.") {
+            if options.strip_www && registrable_root(rest).is_some() {
+                preview.adjustments.push(DomainAdjustment {
+                    line,
+                    original_host: host.clone(),
+                    normalized_host: rest.to_owned(),
+                    reason: "strip_www",
+                });
+                host = rest.to_owned();
+            }
+        } else if let Some(root) = registrable_root(&host).filter(|root| *root != host) {
+            preview.suggestions.push(RootSuggestion {
+                line,
+                original_host: host.clone(),
+                suggested_root: root.to_owned(),
+            });
+        }
+    }
+    Ok(Entry {
+        host,
+        match_kind: options.match_kind,
+    })
+}
+
+fn registrable_root(host: &str) -> Option<&str> {
+    let domain = psl::domain(host.as_bytes())?;
+    if !domain.suffix().is_known() {
+        return None;
+    }
+    std::str::from_utf8(domain.as_bytes()).ok()
 }
 
 pub fn list_v2rayn_rules(json: &str) -> Result<Vec<ImportRule>, InputError> {
@@ -195,7 +259,7 @@ fn read_v2rayn_export(json: &str) -> Result<Vec<Value>, InputError> {
     serde_json::from_str(json).map_err(|_| InputError("请选择 v2rayN 导出的 JSON 规则数组。"))
 }
 
-fn preview_rule(index: usize, row: &Value) -> ImportRule {
+pub(crate) fn preview_rule(index: usize, row: &Value) -> ImportRule {
     // Exported remarks and tag values can contain private paths or connection details.
     let label = format!("第 {} 条规则", index + 1);
     let mut rule = ImportRule {
@@ -302,12 +366,16 @@ pub(crate) fn convert_pattern(domain: &Value) -> Result<Entry, &'static str> {
         "regexp" | "regex" => return Err("使用正则表达式匹配。"),
         _ => return Err("不是精确或后缀匹配项。"),
     };
+    let host = normalize_rule_host(host).map_err(|error| error.0)?;
+    Ok(Entry { host, match_kind })
+}
+
+pub(crate) fn normalize_rule_host(host: &str) -> Result<String, InputError> {
     if host.contains([':', '/', '?', '#', '@', '%', '\\']) || host.chars().any(char::is_whitespace)
     {
-        return Err("未填写纯主机名。");
+        return Err(InputError("未填写纯主机名。"));
     }
-    let host = normalize_domain(host).map_err(|_| "未填写有效的域名。")?;
-    Ok(Entry { host, match_kind })
+    normalize_domain(host).map_err(|_| InputError("未填写有效的域名。"))
 }
 
 #[cfg(test)]
@@ -370,7 +438,10 @@ mod tests {
     fn preview_deduplicates_and_reports_original_line_numbers() {
         let preview = preview_inputs(
             "\r\nhttps://Bücher.example/a\r\n*.example.com\r\nxn--bcher-kva.EXAMPLE.\r\n\r\ncomputer.local",
-            MatchKind::Suffix,
+            PreviewOptions {
+                match_kind: MatchKind::Suffix,
+                strip_www: true,
+            },
         );
         assert_eq!(
             preview.entries,
@@ -385,6 +456,52 @@ mod tests {
             [3, 6]
         );
         assert!(preview.errors.iter().all(|error| !error.message.is_empty()));
+    }
+
+    #[test]
+    fn previews_www_adjustments_and_opt_in_roots_only_when_safe() {
+        let input = "https://www.asmr.one/works\nasmr.one\nwww.co.uk\nwww.com.cn\nwww.github.io\nwww.test.unknown-tld\napi.asmr.one\nwww.docs.example.co.uk";
+        let mut options = PreviewOptions {
+            match_kind: MatchKind::Suffix,
+            strip_www: true,
+        };
+        let preview = preview_inputs(input, options);
+        assert_eq!(
+            preview
+                .entries
+                .iter()
+                .map(|entry| entry.host.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "asmr.one",
+                "www.co.uk",
+                "www.com.cn",
+                "www.github.io",
+                "www.test.unknown-tld",
+                "api.asmr.one",
+                "docs.example.co.uk"
+            ]
+        );
+        assert_eq!(preview.adjustments.len(), 2);
+        assert_eq!(preview.adjustments[0].line, 1);
+        assert_eq!(preview.adjustments[0].original_host, "www.asmr.one");
+        assert_eq!(preview.adjustments[0].normalized_host, "asmr.one");
+        assert_eq!(preview.suggestions.len(), 1);
+        assert_eq!(preview.suggestions[0].line, 7);
+        assert_eq!(preview.suggestions[0].suggested_root, "asmr.one");
+
+        options.strip_www = false;
+        let suffix = preview_inputs(input, options);
+        assert!(suffix.adjustments.is_empty());
+        assert_eq!(suffix.entries[0], entry("www.asmr.one", MatchKind::Suffix));
+        options = PreviewOptions {
+            match_kind: MatchKind::Exact,
+            strip_www: true,
+        };
+        let exact = preview_inputs(input, options);
+        assert!(exact.adjustments.is_empty());
+        assert!(exact.suggestions.is_empty());
+        assert_eq!(exact.entries[0], entry("www.asmr.one", MatchKind::Exact));
     }
 
     // v2rayN writes PascalCase internally and camelCase when copying selected rules.

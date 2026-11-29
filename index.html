@@ -11,7 +11,8 @@
       <div class="shell topbar-content">
         <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>GFW 名单管理器</div>
         <div class="actions">
-          <button id="import-open" class="button quiet" type="button" disabled>导入路由 JSON</button>
+          <button id="import-open" class="button quiet" type="button" disabled>导入</button>
+          <button id="export-open" class="button quiet" type="button" disabled>导出</button>
           <button id="binding-open" class="button quiet" type="button" disabled>离线绑定设置</button>
         </div>
       </div>
@@ -34,9 +35,10 @@
           </div>
         </div>
         <dl id="connection-source" class="connection-source" hidden>
-          <div><dt>GFW 方案</dt><dd id="connection-profile"></dd></div>
+          <div id="connection-profile-row"><dt>GFW 方案</dt><dd id="connection-profile"></dd></div>
           <div><dt>安装目录</dt><dd><code id="connection-folder"></code></dd></div>
           <div><dt>规则数据库</dt><dd><code id="connection-database"></code></dd></div>
+          <div id="connection-mode-row"><dt>同步方式</dt><dd id="connection-mode"></dd></div>
         </dl>
         <div id="connection-target" class="connection-target" hidden>
           <div class="target-details">
@@ -46,11 +48,36 @@
           </div>
           <button id="target-open" class="button" type="button" disabled>选择目标规则</button>
         </div>
-        <p id="connection-runtime" class="connection-runtime" role="status" hidden></p>
+        <div id="connection-runtime-panel" class="connection-runtime-panel" hidden>
+          <div class="connection-runtime-summary" role="status">
+            <span id="connection-runtime-dot" class="status-dot" aria-hidden="true"></span>
+            <div>
+              <strong id="connection-runtime-label"></strong>
+              <p id="connection-runtime" class="hint"></p>
+            </div>
+          </div>
+          <div class="actions connection-runtime-actions">
+            <button id="connection-mode-toggle" class="button small" type="button" disabled>启用免重启热重载</button>
+            <button id="connection-restart" class="button small" type="button" disabled>重启 v2rayN</button>
+            <button id="connection-runtime-check" class="button quiet small" type="button" disabled>核验内核配置</button>
+          </div>
+          <label id="connection-auto-restart-label" class="check-label connection-auto-restart" hidden>
+            <input id="connection-auto-restart" type="checkbox" disabled /> 同步后自动重启 v2rayN
+          </label>
+          <p id="connection-mode-draft" class="hint" hidden>请先同步草稿，再切换同步方式。</p>
+          <p id="connection-mode-help" class="hint" hidden>免重启热重载需要 sing-box 内核和支持自定义规则集的 v2rayN。</p>
+          <p id="connection-runtime-notice" class="runtime-notice" role="status" hidden></p>
+        </div>
+        <div id="routing-group-actions" class="actions routing-group-actions" hidden>
+          <button id="group-undo-open" class="button quiet small" type="button" hidden disabled>撤销上次组导入</button>
+        </div>
+        <p id="group-error" class="error-text" role="alert" hidden></p>
+        <p id="group-notice" class="runtime-notice group-message" role="status" hidden></p>
+        <p id="connection-gfw-error" class="hint group-message" hidden></p>
         <p id="connection-error" class="error-text" role="alert" hidden></p>
       </section>
 
-      <section class="page-heading" aria-labelledby="page-title">
+      <section id="personal-heading" class="page-heading" aria-labelledby="page-title">
         <div>
           <h1 id="page-title">个人代理名单</h1>
           <p id="list-description">也可以离线编辑并保存个人域名名单。</p>
@@ -82,7 +109,7 @@
         </div>
       </section>
 
-      <div class="work-grid">
+      <div id="personal-workspace" class="work-grid">
         <section class="panel list-panel" aria-labelledby="list-title">
           <div class="panel-heading">
             <div class="heading-line"><h2 id="list-title">域名规则</h2><span id="list-count" class="counter" aria-live="polite">0</span></div>
@@ -126,7 +153,7 @@
     <footer class="bottom-bar">
       <div class="shell bottom-content">
         <div class="status"><span id="status-dot" class="status-dot" data-tone="neutral" aria-hidden="true"></span><p id="status" role="status">正在读取名单…</p></div>
-        <div class="actions">
+        <div id="personal-save-actions" class="actions">
           <button id="restore-open" class="button" type="button" disabled>恢复上一版</button>
           <button id="apply-open" class="button primary" type="button" disabled>保存离线名单</button>
         </div>
@@ -143,6 +170,7 @@
             <label id="hosts-label" class="field-label" for="hosts" hidden>域名或 HTTP(S) 网址，每行一条</label>
             <textarea id="hosts" class="field" rows="7" placeholder="docs.example.com&#10;https://www.example.net/guide" autocomplete="off" spellcheck="false" hidden></textarea>
             <label class="check-label"><input id="suffix" type="checkbox" /> 包含子域<span class="hint">（同时匹配此域名本身）</span></label>
+            <label id="strip-www-label" class="check-label suboption" hidden><input id="strip-www" type="checkbox" checked disabled /> 自动去掉 <code>www.</code> 前缀</label>
             <p id="editor-error" class="error-text" role="alert" hidden></p>
             <section id="editor-preview" class="input-preview" aria-labelledby="editor-preview-title" hidden>
               <h3 id="editor-preview-title" tabindex="-1">输入预览</h3>
@@ -180,21 +208,156 @@
       </fieldset>
     </dialog>
 
-    <dialog id="import-dialog" aria-labelledby="import-title">
+    <dialog id="import-dialog" class="wide-dialog" aria-labelledby="import-title">
       <fieldset id="import-fields">
-        <div class="modal-heading"><h2 id="import-title">导入 v2rayN 路由规则</h2></div>
+        <div class="modal-heading"><h2 id="import-title" tabindex="-1">导入</h2></div>
         <div class="modal-body">
-          <p id="import-description" class="hint">选择要导入的代理规则，预览可加入草稿的域名。</p>
-          <div id="import-rules" class="import-rules"></div>
-          <section id="import-preview" class="input-preview" aria-labelledby="import-preview-title" hidden>
-            <h3 id="import-preview-title" tabindex="-1">导入预览</h3>
-            <div id="import-preview-body"></div>
-          </section>
+          <div id="import-file" class="exchange-file" hidden>
+            <span id="import-format" class="match-pill suffix"></span>
+            <span id="import-filename"></span>
+          </div>
+          <fieldset id="import-target-options" class="exchange-targets" hidden>
+            <legend class="visually-hidden">导入目标</legend>
+            <label><input id="import-target-personal" name="import-target" type="radio" value="personal" /> 提取域名到当前个人名单</label>
+            <label><input id="import-target-group" name="import-target" type="radio" value="group" /> 导入为 v2rayN 路由组</label>
+          </fieldset>
+          <p id="import-target-message" class="runtime-notice exchange-target-message" role="status" hidden></p>
+          <div id="import-personal-panel" hidden>
+            <p id="import-description" class="hint"></p>
+            <fieldset id="import-mode" class="exchange-group">
+              <legend>导入方式</legend>
+              <label><input id="import-merge" name="import-mode" type="radio" value="merge" checked /> 合并到当前草稿</label>
+              <label><input id="import-replace" name="import-mode" type="radio" value="replace" /> 替换当前草稿</label>
+            </fieldset>
+            <fieldset id="import-text-options" class="exchange-group" hidden>
+              <legend>无前缀行的默认匹配方式</legend>
+              <label><input id="import-exact" name="import-match" type="radio" value="exact" checked /> 精确匹配</label>
+              <label><input id="import-suffix" name="import-match" type="radio" value="suffix" /> 包含子域</label>
+              <label id="import-strip-label" class="check-label suboption" hidden>
+                <input id="import-strip-www" type="checkbox" checked /> 自动去掉 <code>www.</code> 前缀
+              </label>
+            </fieldset>
+            <div id="import-rules" class="import-rules" hidden></div>
+            <p id="import-error" class="error-text" role="alert" hidden></p>
+            <section id="import-preview" class="input-preview" aria-labelledby="import-preview-title" hidden>
+              <h3 id="import-preview-title" tabindex="-1">导入预览</h3>
+              <div id="import-preview-body"></div>
+            </section>
+          </div>
+          <div id="import-group-panel" hidden>
+            <section id="group-import-preview" class="input-preview">
+              <h3 id="group-import-count"></h3>
+              <dl id="group-import-distribution" class="group-distribution"></dl>
+              <p id="group-import-strategy" class="hint"></p>
+            </section>
+            <div id="group-import-form">
+              <fieldset class="exchange-group">
+                <legend>导入方式</legend>
+                <label><input id="group-import-create" name="group-import-mode" type="radio" value="create" checked /> 新建分组</label>
+                <label><input id="group-import-overwrite" name="group-import-mode" type="radio" value="overwrite" /> 覆盖已有分组</label>
+              </fieldset>
+              <div id="group-create-fields" class="group-form">
+                <label>
+                  <span class="field-label">新分组名称</span>
+                  <input id="group-import-name" class="field" type="text" autocomplete="off" />
+                </label>
+                <label id="group-create-strategy">
+                  <span class="field-label">域名策略</span>
+                  <select id="group-import-domain-strategy" class="field">
+                    <option value="AsIs">AsIs</option>
+                    <option value="IPIfNonMatch">IPIfNonMatch</option>
+                    <option value="IPOnDemand">IPOnDemand</option>
+                  </select>
+                </label>
+                <label id="group-activation-label" class="check-label">
+                  <input id="group-import-active" type="checkbox" /> 导入后设为活动分组
+                </label>
+                <p id="group-activation-help" class="hint" hidden>此数据库版本需要在 v2rayN 中切换活动分组。</p>
+              </div>
+              <div id="group-overwrite-fields" class="group-form" hidden>
+                <label>
+                  <span class="field-label">覆盖目标</span>
+                  <select id="group-overwrite-target" class="field"></select>
+                </label>
+                <p id="group-overwrite-summary" class="group-warning" aria-live="polite"></p>
+              </div>
+              <p id="group-import-draft" class="group-warning group-message" hidden>当前个人域名草稿会保留。如果路由来源发生变化，请重新核对草稿。</p>
+              <p id="group-import-error" class="error-text" role="alert" hidden></p>
+            </div>
+          </div>
         </div>
         <div class="modal-footer actions">
           <button id="import-cancel" class="button quiet" type="button">取消</button>
-          <button id="import-check" class="button" type="button" disabled>预览所选</button>
+          <button id="import-check" class="button" type="button" hidden disabled>预览所选</button>
           <button id="import-stage" class="button primary" type="button" disabled>加入草稿</button>
+        </div>
+      </fieldset>
+    </dialog>
+
+    <dialog id="export-dialog" class="wide-dialog" aria-labelledby="export-title">
+      <fieldset id="export-fields">
+        <div class="modal-heading"><h2 id="export-title" tabindex="-1">导出</h2></div>
+        <div class="modal-body">
+          <fieldset id="export-target-options" class="exchange-targets" hidden>
+            <legend class="visually-hidden">导出对象</legend>
+            <label><input id="export-target-personal" name="export-target" type="radio" value="personal" checked /> 当前个人名单</label>
+            <label><input id="export-target-group" name="export-target" type="radio" value="group" /> v2rayN 路由组</label>
+          </fieldset>
+          <div id="export-personal-panel">
+            <fieldset class="format-options">
+              <legend>文件格式</legend>
+              <label class="import-rule">
+                <input id="export-standard" name="export-format" type="radio" value="standardJson" checked />
+                <span><strong>标准名单 JSON</strong><small>备份与跨设备迁移 · .json</small></span>
+              </label>
+              <label class="import-rule">
+                <input name="export-format" type="radio" value="plainText" />
+                <span><strong>纯文本规则清单</strong><small>逐行查看或编辑 · .txt</small></span>
+              </label>
+              <label class="import-rule">
+                <input name="export-format" type="radio" value="singBox" />
+                <span><strong>sing-box 规则集</strong><small>规则集源文件 · .json</small></span>
+              </label>
+              <label class="import-rule">
+                <input name="export-format" type="radio" value="v2rayn" />
+                <span><strong>v2rayN 路由规则</strong><small>用于导入 v2rayN 路由设置 · .json</small></span>
+              </label>
+            </fieldset>
+            <fieldset id="export-scope" class="exchange-group" hidden>
+              <legend>导出范围</legend>
+              <label><input id="export-draft" name="export-scope" type="radio" value="draft" checked /> <span id="export-draft-label"></span></label>
+              <label><input id="export-saved" name="export-scope" type="radio" value="saved" /> <span id="export-saved-label"></span></label>
+            </fieldset>
+            <p id="export-summary" class="export-summary hint" aria-live="polite"></p>
+            <p id="export-error" class="error-text" role="alert" hidden></p>
+          </div>
+          <div id="export-group-panel" hidden>
+            <p id="group-export-loading" class="hint" role="status" hidden>正在读取路由组…</p>
+            <p id="group-export-error" class="error-text" role="alert" hidden></p>
+            <button id="group-export-retry" class="button small group-message" type="button" hidden>重新读取路由组</button>
+            <div id="group-export-content" hidden>
+              <fieldset class="format-options">
+                <legend>选择路由组</legend>
+                <div id="group-export-list" class="group-picker import-rules"></div>
+              </fieldset>
+              <fieldset class="exchange-group">
+                <legend>文件格式</legend>
+                <label><input id="group-export-package" name="group-export-format" type="radio" value="package" checked /> 路由组完整包 JSON</label>
+                <label><input id="group-export-native" name="group-export-format" type="radio" value="native" /> v2rayN 原生规则数组 JSON</label>
+              </fieldset>
+              <section id="group-export-preview" class="input-preview" aria-live="polite" hidden>
+                <h3 id="group-export-count"></h3>
+                <dl id="group-export-distribution" class="group-distribution"></dl>
+                <p id="group-export-hot" class="hint" hidden></p>
+                <p id="group-export-draft" class="group-warning" hidden>组导出使用已同步的数据。若要包含当前草稿，请先同步。</p>
+              </section>
+              <p class="hint group-message">导出会移除方案级的本机资源路径。分享前请核对进程路径、备注和更新地址。</p>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer actions">
+          <button id="export-cancel" class="button quiet" type="button">取消</button>
+          <button id="export-save" class="button primary" type="button">选择保存位置并导出</button>
         </div>
       </fieldset>
     </dialog>
@@ -225,7 +388,7 @@
       </fieldset>
     </dialog>
 
-    <dialog id="review-dialog" aria-labelledby="review-title">
+    <dialog id="review-dialog" aria-labelledby="review-title" aria-describedby="review-description">
       <fieldset id="review-fields">
         <div class="modal-heading"><h2 id="review-title" tabindex="-1">核对变更</h2></div>
         <div class="modal-body">

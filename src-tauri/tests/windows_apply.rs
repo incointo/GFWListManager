@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
-use gfw_list_manager::domain::{Entry, MatchKind};
+use gfw_list_manager::domain::{Entry, MatchKind, PreviewOptions};
+use gfw_list_manager::exchange::{ExportFormat, inspect_import_bytes, render_export};
 use gfw_list_manager::ruleset::render_ruleset;
 use gfw_list_manager::store::RulesStore;
 use serde_json::{Value, json};
@@ -495,4 +496,87 @@ fn installed_sing_box_reloads_the_atomically_changed_rule_set_in_place() {
 
     store.apply_list(&[], &added.revision).unwrap();
     assert_selected_port(0, proxy, host, &endpoints, &mut kernel, dir.path());
+}
+
+#[test]
+fn exporting_and_importing_an_offline_list_preserves_sync_and_rollback() {
+    let dir = tempdir().unwrap();
+    let store = RulesStore::new(dir.path().join("offline"));
+    let initial = store.load_list().unwrap();
+    let saved = store
+        .apply_list(
+            &[exact("docs.example.com"), suffix("example.org")],
+            &initial.revision,
+        )
+        .unwrap();
+    let backup = render_export(&saved.entries, ExportFormat::StandardJson).unwrap();
+    let foreign = exact("changed.example.com");
+    let changed = store
+        .apply_list(&[foreign.clone()], &saved.revision)
+        .unwrap();
+    let import = inspect_import_bytes(
+        &backup,
+        PreviewOptions {
+            match_kind: MatchKind::Suffix,
+            strip_www: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(store.load_list().unwrap().entries, changed.entries);
+    let replaced = store
+        .apply_list(&import.entries, &changed.revision)
+        .unwrap();
+    assert_eq!(replaced.entries, saved.entries);
+    assert_eq!(
+        store.restore_previous(&replaced.revision).unwrap().entries,
+        [foreign]
+    );
+}
+
+#[test]
+fn installed_sing_box_matches_the_exported_source() {
+    let Some(executable) = sing_box_executable() else {
+        eprintln!("GFW_TEST_SING_BOX is unset; skipped matching an exported rule source");
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("exported list.json");
+    fs::write(
+        &file,
+        render_export(
+            &[exact("docs.example.net"), suffix("example.org")],
+            ExportFormat::SingBox,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for (host, matches) in [
+        ("docs.example.net", true),
+        ("sub.docs.example.net", false),
+        ("example.org", true),
+        ("api.example.org", true),
+        ("otherexample.org", false),
+    ] {
+        let output = Command::new(&executable)
+            .args(["--disable-color", "rule-set", "match", "--format", "source"])
+            .arg(&file)
+            .arg(host)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let messages = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            messages.contains("match rules."),
+            matches,
+            "{host}: {messages}"
+        );
+    }
 }

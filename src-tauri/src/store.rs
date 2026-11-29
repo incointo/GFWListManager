@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use tempfile::{Builder, TempPath};
 
-const RULES_FILE: &str = "personal-proxy.json";
-const MAPPING_FILE: &str = "v2rayn-rulesets.json";
+pub(crate) const RULES_FILE: &str = "personal-proxy.json";
+pub(crate) const MAPPING_FILE: &str = "v2rayn-rulesets.json";
 const BACKUP_DIR: &str = ".backups";
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -205,7 +205,7 @@ fn file_error(operation: &'static str, path: &Path, source: io::Error) -> StoreE
     }
 }
 
-fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+pub(crate) fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -240,7 +240,7 @@ fn file_exists(path: &Path) -> Result<bool, StoreError> {
     }
 }
 
-fn stage(path: &Path, bytes: &[u8]) -> Result<TempPath, StoreError> {
+pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<TempPath, StoreError> {
     let directory = path.parent().expect("store files have a parent directory");
     fs::create_dir_all(directory).map_err(|error| file_error("创建目录", directory, error))?;
     let directory =
@@ -256,7 +256,7 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<TempPath, StoreError> {
     Ok(staged.into_temp_path())
 }
 
-fn persist(staged: TempPath, path: &Path, replace: bool) -> Result<(), StoreError> {
+pub(crate) fn persist(staged: TempPath, path: &Path, replace: bool) -> Result<(), StoreError> {
     // TempPath uses MoveFileExW on Windows. Both names are in the same directory and volume.
     let destination = staged
         .parent()

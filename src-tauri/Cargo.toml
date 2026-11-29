@@ -1,6 +1,6 @@
 [package]
 name = "gfw-list-manager"
-version = "0.3.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.90"
 
@@ -11,6 +11,7 @@ name = "gfw_list_manager"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+psl = "2.1.261"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -21,7 +22,7 @@ tauri-plugin-single-instance = "2"
 tempfile = "3"
 thiserror = "2"
 url = "2"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_Security", "Win32_UI_WindowsAndMessaging"] }
