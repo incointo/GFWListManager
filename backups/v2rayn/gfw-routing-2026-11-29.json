@@ -1,0 +1,20 @@
+{
+  "format": "gfw-list-manager-routing-group",
+  "schemaVersion": 1,
+  "group": {
+    "remarks": "GFW名单代理",
+    "url": "",
+    "rules": [
+      {"Domain":["domain:1lib.sk","domain:a6api.vip","domain:asmr.one","domain:asmrgay.com","domain:candy2.top","domain:findai8.com","domain:github.com","domain:go-to-library.sk","domain:google.play","domain:ipforai.cc","domain:paltalk.com","domain:pinaic.com","domain:scribd.com","domain:z-lib.gd","domain:z-lib.gl","domain:z-lib.sk","domain:z-library.sk"],"Enabled":true,"Id":"5725842784734907889","OutboundTag":"proxy","Port":"","Remarks":"各种需要代理的网站","RuleType":0},
+      {"Id":"4645422531059081931","Port":"","OutboundTag":"direct","Ip":["geoip:private"],"Enabled":true,"Remarks":"局域网IP直连"},
+      {"Id":"4994443741648748257","OutboundTag":"direct","Domain":["geosite:private"],"Enabled":true,"Remarks":"局域网域名直连"},
+      {"Id":"5186179198103017713","Port":"","OutboundTag":"direct","Domain":["domain:mianshiya.com"],"Enabled":true,"Remarks":"保留面试鸭直连"},
+      {"Id":"4619139070278962028","OutboundTag":"proxy","Domain":["geosite:google"],"Enabled":true,"Remarks":"Google代理"},
+      {"Id":"5210705992251312625","OutboundTag":"proxy","Domain":["geosite:gfw"],"Enabled":true,"Remarks":"GFW名单代理"},
+      {"Id":"4878416109330108969","OutboundTag":"proxy","Domain":["domain:chatgpt.com","domain:openai.com","domain:oaistatic.com","domain:oaiusercontent.com","domain:oaistatsig.com","full:challenges.cloudflare.com"],"Enabled":true,"Remarks":"OpenAI和ChatGPT代理补充"},
+      {"Id":"5690474299548418614","OutboundTag":"proxy","Domain":["geosite:telegram"],"Enabled":true,"Remarks":"Telegram域名代理"},
+      {"Id":"5591147441805216751","OutboundTag":"proxy","Ip":["geoip:telegram"],"Enabled":true,"Remarks":"Telegram IP代理"},
+      {"Id":"5077748578242553979","Port":"0-65535","OutboundTag":"direct","Enabled":true,"Remarks":"名单外全部直连"}
+    ]
+  }
+}
