@@ -1,13 +1,13 @@
 {
   "name": "gfw-list-manager",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
-    "test": "node --test src/test/draft.test.mjs"
+    "test": "node --test src/test/*.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.5"

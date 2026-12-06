@@ -1,6 +1,6 @@
 [package]
 name = "gfw-list-manager"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.90"
 
@@ -16,8 +16,9 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 tempfile = "3"
 thiserror = "2"

@@ -1,0 +1,16 @@
+{
+  "identifier": "quick-add",
+  "description": "快速添加浮窗",
+  "windows": ["quick-add"],
+  "permissions": [
+    "allow-get-quick-add-context",
+    "allow-preview-inputs",
+    "allow-quick-add-entries",
+    "allow-hide-quick-add",
+    "allow-resize-quick-add",
+    "allow-show-main-window",
+    "allow-restart-v2rayn",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

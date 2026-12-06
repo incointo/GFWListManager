@@ -1,3 +1,4 @@
+use crate::domain::MatchKind;
 use crate::v2rayn_rules::{HotRuleLayout, RuleTracking, TargetRuleRef};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -8,6 +9,30 @@ use std::sync::{Mutex, MutexGuard};
 const SETTINGS_FILE: &str = "v2rayn-folder.json";
 static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
 
+pub(crate) const DEFAULT_QUICK_ADD_SHORTCUT: &str = "Alt+Shift+G";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct TrayPreferences {
+    pub close_to_tray: bool,
+    pub shortcut_enabled: bool,
+    pub shortcut: String,
+    pub default_match_kind: MatchKind,
+    pub strip_www: bool,
+}
+
+impl Default for TrayPreferences {
+    fn default() -> Self {
+        Self {
+            close_to_tray: true,
+            shortcut_enabled: true,
+            shortcut: DEFAULT_QUICK_ADD_SHORTCUT.into(),
+            default_match_kind: MatchKind::Suffix,
+            strip_www: true,
+        }
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Settings {
@@ -17,6 +42,26 @@ struct Settings {
     targets: Vec<ProfileTarget>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     auto_restart_folders: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "is_default_tray_preferences")]
+    tray: TrayPreferences,
+}
+
+fn is_default_tray_preferences(preferences: &TrayPreferences) -> bool {
+    *preferences == TrayPreferences::default()
+}
+
+pub(crate) fn load_tray_preferences(data_dir: &Path) -> io::Result<TrayPreferences> {
+    Ok(read_settings(data_dir)?.tray)
+}
+
+pub(crate) fn save_tray_preferences(
+    data_dir: &Path,
+    preferences: &TrayPreferences,
+) -> io::Result<()> {
+    let _guard = lock_settings()?;
+    let mut settings = read_settings(data_dir)?;
+    settings.tray = preferences.clone();
+    write_settings(data_dir, &settings)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -161,6 +206,7 @@ fn write_settings(data_dir: &Path, settings: &Settings) -> io::Result<()> {
     if settings.folder.is_none()
         && settings.targets.is_empty()
         && settings.auto_restart_folders.is_empty()
+        && is_default_tray_preferences(&settings.tray)
     {
         return match fs::remove_file(destination) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -186,6 +232,30 @@ fn lock_settings() -> io::Result<MutexGuard<'static, ()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_settings_upgrade_without_discarding_the_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let selected = root.join("v2rayN");
+        save_folder(root, Some(&selected)).unwrap();
+        set_auto_restart(root, &selected, true).unwrap();
+        assert_eq!(
+            load_tray_preferences(root).unwrap(),
+            TrayPreferences::default()
+        );
+        let preferences = TrayPreferences {
+            shortcut_enabled: false,
+            default_match_kind: MatchKind::Exact,
+            ..TrayPreferences::default()
+        };
+        save_tray_preferences(root, &preferences).unwrap();
+        assert_eq!(load_tray_preferences(root).unwrap(), preferences);
+        assert!(auto_restart(root, &selected).unwrap());
+        assert_eq!(load_folder(root).unwrap(), Some(selected));
+        save_folder(root, None).unwrap();
+        assert_eq!(load_tray_preferences(root).unwrap(), preferences);
+    }
 
     fn get_binding(data: &Path, folder: &Path, id: &str) -> io::Result<Option<SavedTarget>> {
         Ok(get_profile_state(data, folder, id)?.binding)

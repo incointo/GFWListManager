@@ -312,6 +312,11 @@ textarea.field { min-height: 100px; resize: vertical; }
 .check-label.suboption { margin: 6px 0 0 23px; font-size: 13px; }
 input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; flex: 0 0 auto; margin: 0 2px 0 0; accent-color: var(--accent); }
 .error-text { margin: 12px 0 0; color: #9a3445; }
+.quick-settings-fields { gap: 11px; }
+.quick-settings-fields .check-label, .quick-settings-fields .error-text { margin-top: 0; }
+.quick-shortcut-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.quick-shortcut-row > span { margin-right: auto; }
+#quick-record[aria-pressed="true"] { border-color: var(--accent); background: #f0f8fa; }
 .input-preview { margin-top: 15px; padding: 13px; border: 1px solid #dce7ee; border-radius: 8px; background: #f8fafb; }
 .input-preview > h3 { font-size: 14px; }
 .preview-group { margin-top: 8px; }

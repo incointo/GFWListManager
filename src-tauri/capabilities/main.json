@@ -25,6 +25,11 @@
     "allow-set-auto-restart",
     "allow-restart-v2rayn",
     "allow-initialize-binding",
-    "allow-reveal-binding"
+    "allow-reveal-binding",
+    "allow-get-tray-shortcut-settings",
+    "allow-update-tray-shortcut-settings",
+    "allow-open-quick-add",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

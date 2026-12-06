@@ -21,6 +21,14 @@ fn main() {
         "restart_v2rayn",
         "initialize_binding",
         "reveal_binding",
+        "get_quick_add_context",
+        "quick_add_entries",
+        "get_tray_shortcut_settings",
+        "update_tray_shortcut_settings",
+        "open_quick_add",
+        "show_main_window",
+        "hide_quick_add",
+        "resize_quick_add",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to generate Tauri build configuration");

@@ -2,8 +2,10 @@ mod connection;
 pub mod domain;
 pub mod exchange;
 pub mod group_exchange;
+mod quick_add;
 pub mod ruleset;
 pub mod store;
+mod tray;
 pub mod v2rayn_group;
 mod v2rayn_hot;
 mod v2rayn_process;
@@ -14,10 +16,11 @@ mod v2rayn_runtime;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
@@ -143,6 +146,7 @@ struct AppState {
     offline: RulesStore,
     connection_lock: Mutex<()>,
     import_session: Mutex<Option<CachedImportSession>>,
+    quick_add_busy: AtomicBool,
 }
 
 impl AppState {
@@ -152,6 +156,7 @@ impl AppState {
             data_dir,
             connection_lock: Mutex::new(()),
             import_session: Mutex::new(None),
+            quick_add_busy: AtomicBool::new(false),
         }
     }
 
@@ -736,9 +741,16 @@ fn set_auto_restart(
 async fn restart_v2rayn(
     expected_revision: String,
     app: AppHandle,
+    window: WebviewWindow,
 ) -> Result<AppSnapshot, CommandError> {
+    let quick = window.label() == "quick-add";
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let _writing = if quick {
+            Some(quick_add::BusyGuard::new(&state.quick_add_busy)?)
+        } else {
+            None
+        };
         let _lock = state.lock_connection()?;
         let profile = connected_profile(&state)?;
         let snapshot = profile.load()?;
@@ -746,7 +758,11 @@ async fn restart_v2rayn(
             return Err(ProfileError::Conflict.into());
         }
         let verified = restart_and_verify(&profile, &snapshot)?;
-        Ok(AppSnapshot::Connected(Box::new(verified)))
+        let result = AppSnapshot::Connected(Box::new(verified));
+        if quick {
+            let _ = app.emit_to("main", "list-updated", &result);
+        }
+        Ok(result)
     })
     .await
     .map_err(|_| CommandError::new("restart", "重启任务未能完成，可回到 v2rayN 按 F5。"))?
@@ -853,16 +869,19 @@ fn reveal_binding(state: State<'_, AppState>) -> Result<(), CommandError> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            let _ = tray::show_main(app);
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tray::shortcut_plugin())
         .setup(|app| {
-            app.manage(AppState::new(app.path().app_local_data_dir()?));
+            let directory = app.path().app_local_data_dir()?;
+            app.manage(AppState::new(directory.clone()));
+            if let Err(error) = tray::setup(app.handle(), &directory) {
+                eprintln!("无法初始化系统托盘：{error}");
+            }
             Ok(())
         })
+        .on_window_event(tray::watch_window)
         .invoke_handler(tauri::generate_handler![
             load_list,
             choose_v2rayn_folder,
@@ -885,6 +904,14 @@ pub fn run() {
             restart_v2rayn,
             initialize_binding,
             reveal_binding,
+            quick_add::get_quick_add_context,
+            quick_add::quick_add_entries,
+            tray::get_tray_shortcut_settings,
+            tray::update_tray_shortcut_settings,
+            tray::open_quick_add,
+            tray::show_main_window,
+            tray::hide_quick_add,
+            tray::resize_quick_add,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run GFW List Manager");

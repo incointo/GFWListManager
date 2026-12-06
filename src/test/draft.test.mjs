@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   coveringSuffix, defaultStripWww, diffEntries, rebaseDraft, replaceSuggestedHost, sameSource,
+  shortcutFromKey,
   groupBadges, groupDefaultRemarks, groupDistribution, groupRefreshConflicts,
   exportTargetOptions, importTargetOptions, personalImportBlock,
   stageEntries, stageImport, stageImportEntries,
@@ -9,6 +10,27 @@ import {
 
 const exact = (host) => ({ host, matchKind: 'exact' });
 const suffix = (host) => ({ host, matchKind: 'suffix' });
+
+test('records modified physical keys and rejects bare typing', () => {
+  const key = { code: 'KeyG', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false };
+  assert.equal(shortcutFromKey(key), undefined);
+  assert.equal(shortcutFromKey({ ...key, altKey: true, shiftKey: true }), 'Alt+Shift+G');
+  assert.equal(shortcutFromKey({ ...key, ctrlKey: true, code: 'Digit7' }), 'Ctrl+7');
+  assert.equal(shortcutFromKey({ ...key, altKey: true, code: 'AltLeft' }), undefined);
+  assert.equal(shortcutFromKey({ ...key, altKey: true, code: '', key: 'w' }), 'Alt+W');
+  assert.equal(shortcutFromKey({ ...key, ctrlKey: true, code: '', key: 'F8' }), 'Ctrl+F8');
+});
+
+test('a quick-add refresh keeps unsaved changes available for rebase', () => {
+  const saved = exact('base.example');
+  const added = suffix('quick.example');
+  const draft = exact('draft.example');
+  const before = { entries: [saved], revision: 'before' };
+  const latest = { entries: [saved, added], revision: 'after' };
+  assert.equal(groupRefreshConflicts(before, latest, true), true);
+  assert.equal(groupRefreshConflicts(before, latest, false), false);
+  assert.deepEqual(rebaseDraft(before.entries, latest.entries, [saved, draft]), [saved, draft, added]);
+});
 
 test('legacy www rules retain their host by default when reopened', () => {
   assert.equal(defaultStripWww(suffix('www.example.com')), false);

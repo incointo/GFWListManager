@@ -1,11 +1,30 @@
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { coveringSuffix, replaceSuggestedHost, type Entry, type MatchKind } from './entry-preview.ts';
 
-type MatchKind = 'exact' | 'suffix';
+export { coveringSuffix, replaceSuggestedHost };
 type RuntimeCommand = 'restart_v2rayn' | 'set_auto_restart' | 'check_runtime_status';
 
-interface Entry {
-  host: string;
-  matchKind: MatchKind;
+interface TraySettings {
+  closeToTray: boolean;
+  shortcutEnabled: boolean;
+  shortcut: string;
+  defaultMatchKind: MatchKind;
+  stripWww: boolean;
+  shortcutError: string | null;
+}
+
+export function shortcutFromKey(event: Pick<KeyboardEvent, 'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'code'>
+  & { key?: string }) {
+  if (!event.altKey && !event.ctrlKey && !event.metaKey) return undefined;
+  const reportedKey = event.key === ' ' ? 'Space' : event.key ?? '';
+  const namedKey = /^(?:F(?:[1-9]|1\d|2[0-4])|Space|Enter|Backspace|Delete|Home|End|PageUp|PageDown|Arrow(?:Up|Down|Left|Right))$/;
+  const key = /^(?:Key|Digit)([A-Z0-9])$/.exec(event.code)?.[1]
+    ?? (/^[a-z\d]$/i.test(reportedKey) ? reportedKey.toUpperCase() : undefined)
+    ?? [event.code, reportedKey].find((part) => namedKey.test(part));
+  if (!key) return undefined;
+  return [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift',
+    event.metaKey && 'Super', key].filter(Boolean).join('+');
 }
 
 type TargetRuleRef =
@@ -197,16 +216,6 @@ export function diffEntries(base: Entry[], draft: Entry[]): Changes {
   };
 }
 
-export function coveringSuffix(entry: Entry, suffixes: ReadonlySet<string>): string | undefined {
-  let host = entry.host;
-  if (entry.matchKind === 'exact' && suffixes.has(host)) return host;
-  for (let dot = host.indexOf('.'); dot >= 0; dot = host.indexOf('.')) {
-    host = host.slice(dot + 1);
-    if (suffixes.has(host)) return host;
-  }
-  return undefined;
-}
-
 export function stageEntries(current: Entry[], candidates: Entry[], original?: Entry) {
   const entries = new Map(current.map((entry) => [entryKey(entry), entry]));
   const added: Entry[] = [];
@@ -253,13 +262,6 @@ export function stageImport(
 
 export function defaultStripWww(entry?: Entry): boolean {
   return !entry?.host.startsWith('www.');
-}
-
-export function replaceSuggestedHost(text: string, line: number, suggestedRoot: string): string {
-  const parts = text.split(/(\r?\n)/);
-  const index = (line - 1) * 2;
-  if (parts[index]?.trim()) parts[index] = suggestedRoot;
-  return parts.join('');
 }
 
 function sameTarget(left: TargetRuleRef | null, right: TargetRuleRef | null): boolean {
@@ -393,11 +395,18 @@ function start() {
   const stripWww = el<HTMLInputElement>('strip-www');
   const autoRestart = el<HTMLInputElement>('connection-auto-restart');
   const targetAck = el<HTMLInputElement>('target-anchor-ack');
+  const trayModal = dialog('quick-settings-dialog');
+  const trayFields = el<HTMLFieldSetElement>('quick-settings-fields');
+  const recordShortcut = button('quick-record');
 
   let base: Snapshot | undefined;
   let draft: Entry[] = [];
   let changes: Changes = { added: [], removed: [] };
   let busy = false;
+  let pendingQuickRefresh = false;
+  let trayBusy = false;
+  let recording = false;
+  let trayShortcut = 'Alt+Shift+G';
   let conflict = false;
   let sourceChanged = false;
   let editorMode: 'add' | 'edit' | 'bulk' = 'add';
@@ -504,6 +513,7 @@ function start() {
     } finally {
       busy = false;
       syncControls();
+      queueMicrotask(flushQuickRefresh);
     }
   }
 
@@ -511,6 +521,114 @@ function start() {
     dialog(id).showModal();
     el(focusId).focus();
   }
+
+  function renderShortcutRecording() {
+    recordShortcut.textContent = recording ? '按下组合键…' : trayShortcut;
+    recordShortcut.setAttribute('aria-pressed', String(recording));
+    recordShortcut.disabled = !input('quick-shortcut-enabled').checked;
+    button('quick-reset').disabled = recordShortcut.disabled;
+  }
+
+  function setTrayBusy(value: boolean) {
+    trayBusy = value;
+    trayFields.disabled = value;
+    el<HTMLFormElement>('quick-settings-form').querySelector<HTMLButtonElement>('[type="submit"]')!.disabled = value;
+  }
+
+  function renderTraySettings(settings: TraySettings) {
+    input('quick-close-tray').checked = settings.closeToTray;
+    input('quick-shortcut-enabled').checked = settings.shortcutEnabled;
+    el<HTMLSelectElement>('quick-default-match').value = settings.defaultMatchKind;
+    input('quick-strip').checked = settings.stripWww;
+    input('quick-strip').disabled = settings.defaultMatchKind === 'exact';
+    trayShortcut = settings.shortcut;
+    recording = false;
+    renderShortcutRecording();
+    message('quick-shortcut-status', settings.shortcutError ?? '');
+    button('quick-open').title = settings.shortcutError ?? (settings.shortcutEnabled ? settings.shortcut : '');
+  }
+
+  button('quick-open').onclick = () => {
+    void invoke('open_quick_add').catch((error) => status(errorText(error), 'warning'));
+  };
+  button('quick-settings-open').onclick = async () => {
+    if (trayBusy || trayModal.open) return;
+    setTrayBusy(true);
+    message('quick-settings-error', '');
+    showDialog('quick-settings-dialog', 'quick-settings-cancel');
+    try {
+      renderTraySettings(await invoke<TraySettings>('get_tray_shortcut_settings'));
+      setTrayBusy(false);
+    } catch (error) {
+      message('quick-settings-error', errorText(error));
+      // Keep the saved values intact if the native settings could not be loaded.
+      trayBusy = false;
+    }
+  };
+  recordShortcut.onclick = () => {
+    recording = !recording;
+    renderShortcutRecording();
+  };
+  recordShortcut.onkeydown = (event) => {
+    if (!recording || event.isComposing || event.repeat) return;
+    if (event.key === 'Tab') {
+      recording = false;
+      renderShortcutRecording();
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      recording = false;
+      renderShortcutRecording();
+      return;
+    }
+    const captured = shortcutFromKey(event);
+    if (captured) {
+      trayShortcut = captured;
+      recording = false;
+      message('quick-settings-error', '');
+      renderShortcutRecording();
+    } else if (!['Control', 'Alt', 'Shift', 'Meta'].includes(event.key)) {
+      message('quick-settings-error', '请按 Ctrl、Alt 或 Win 加字母、数字或功能键。');
+    }
+  };
+  button('quick-reset').onclick = () => {
+    trayShortcut = 'Alt+Shift+G';
+    recording = false;
+    message('quick-settings-error', '');
+    renderShortcutRecording();
+  };
+  input('quick-shortcut-enabled').onchange = () => {
+    recording = false;
+    renderShortcutRecording();
+  };
+  el<HTMLSelectElement>('quick-default-match').onchange = () => {
+    input('quick-strip').disabled = el<HTMLSelectElement>('quick-default-match').value === 'exact';
+  };
+  button('quick-settings-cancel').onclick = () => { if (!trayBusy) trayModal.close(); };
+  trayModal.addEventListener('cancel', (event) => { if (trayBusy) event.preventDefault(); });
+  el<HTMLFormElement>('quick-settings-form').onsubmit = async (event) => {
+    event.preventDefault();
+    if (trayBusy || recording || trayFields.disabled) return;
+    setTrayBusy(true);
+    message('quick-settings-error', '');
+    try {
+      const settings = {
+        closeToTray: input('quick-close-tray').checked,
+        shortcutEnabled: input('quick-shortcut-enabled').checked,
+        shortcut: trayShortcut,
+        defaultMatchKind: el<HTMLSelectElement>('quick-default-match').value,
+        stripWww: input('quick-strip').checked,
+      };
+      renderTraySettings(await invoke<TraySettings>('update_tray_shortcut_settings', { settings }));
+      trayModal.close();
+    } catch (error) {
+      message('quick-settings-error', errorText(error));
+    } finally {
+      setTrayBusy(false);
+    }
+  };
 
   function renderRows() {
     const query = search.value.trim().toLowerCase();
@@ -731,23 +849,31 @@ function start() {
     status('规则来源已变化，请重新读取。', 'warning');
   }
 
-  async function readSnapshot(resolution?: 'merge' | 'replace' | 'refresh') {
+  function flushQuickRefresh() {
+    if (!pendingQuickRefresh || busy || document.querySelector('dialog[open]')) return;
+    pendingQuickRefresh = false;
+    void readSnapshot('quick-add');
+  }
+
+  async function readSnapshot(resolution?: 'merge' | 'replace' | 'refresh' | 'quick-add') {
     await withBusy(async () => {
       if (!base) renderRows();
       message('conflict-error', '');
-      status('正在读取名单…');
+      if (resolution !== 'quick-add') status('正在读取名单…');
       try {
         const latest = await invoke<Snapshot>('load_list');
         const changedSource = !!base && !sameSource(base, latest);
+        const refresh = resolution === 'refresh' || resolution === 'quick-add';
         if (base && ((resolution === 'merge' && changedSource)
-          || (resolution === 'refresh' && hasChanges() && (changedSource || base.revision !== latest.revision)))) {
+          || (refresh && groupRefreshConflicts(base, latest, hasChanges())))) {
           markConflict(changedSource);
-          el('conflict-title').focus();
+          if (resolution === 'quick-add') status('快速添加已更新名单，草稿仍在。', 'warning');
+          else el('conflict-title').focus();
           return;
         }
         const nextDraft = resolution === 'merge' && base
           ? rebaseDraft(base.entries, latest.entries, draft)
-          : resolution === 'refresh' && hasChanges() ? draft : latest.entries;
+          : refresh && hasChanges() ? draft : latest.entries;
         acceptSnapshot(latest, nextDraft);
         await refreshGroupCatalog();
         if (latest.groupConnection && !latest.connection) {
@@ -757,7 +883,8 @@ function start() {
         } else if (hasChanges() || latest.connection?.needsTargetSelection) {
           pendingStatus();
         } else {
-          status('已读取 ' + latest.entries.length + ' 条域名。');
+          status((resolution === 'quick-add' ? '快速添加已同步，当前共 ' : '已读取 ')
+            + latest.entries.length + ' 条域名。');
         }
       } catch (error) {
         if (resolution === 'merge' || resolution === 'replace') message('conflict-error', errorText(error));
@@ -1891,6 +2018,15 @@ function start() {
     });
   }
   renderConnection();
+  for (const modal of document.querySelectorAll('dialog')) {
+    modal.addEventListener('close', flushQuickRefresh);
+  }
+  void getCurrentWebviewWindow().listen('list-updated', () => {
+    pendingQuickRefresh = true;
+    flushQuickRefresh();
+  }).catch((error) => {
+    status(errorText(error), 'warning');
+  });
   void readSnapshot();
 }
 

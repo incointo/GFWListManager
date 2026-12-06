@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>快速添加代理</title>
+  <link rel="stylesheet" href="/src/quick-add.css" />
+</head>
+<body>
+  <main class="launcher" aria-label="快速添加代理">
+    <div class="query">
+      <span class="icon" aria-hidden="true"></span>
+      <textarea id="query" rows="1" maxlength="65536" spellcheck="false" aria-label="输入网址或域名"
+        placeholder="粘贴网址或输入域名"></textarea>
+      <button id="submit" type="button" class="primary" disabled>添加 <kbd>↵</kbd></button>
+      <button id="open-main" type="button" class="primary" hidden>打开主窗口</button>
+    </div>
+    <div id="result" class="result" hidden>
+      <ul id="preview" aria-label="输入预览"></ul>
+    </div>
+    <div id="feedback-row" class="feedback-row" hidden>
+      <p id="feedback" role="status" aria-live="polite"></p>
+      <button id="restart" type="button" hidden>重启 v2rayN</button>
+    </div>
+    <footer>
+      <p id="target" title="">正在读取目标…</p>
+      <button id="match" type="button" aria-label="切换域名匹配方式">包含子域 <kbd>Tab</kbd></button>
+      <button id="strip" type="button" aria-label="自动去掉 www. 前缀" aria-pressed="true">去 www. <kbd>Alt+W</kbd></button>
+    </footer>
+  </main>
+  <script type="module" src="/src/quick-add.ts"></script>
+</body>
+</html>

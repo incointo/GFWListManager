@@ -11,6 +11,8 @@
       <div class="shell topbar-content">
         <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>GFW 名单管理器</div>
         <div class="actions">
+          <button id="quick-open" class="button quiet" type="button">快速添加</button>
+          <button id="quick-settings-open" class="button quiet" type="button">快捷设置</button>
           <button id="import-open" class="button quiet" type="button" disabled>导入</button>
           <button id="export-open" class="button quiet" type="button" disabled>导出</button>
           <button id="binding-open" class="button quiet" type="button" disabled>离线绑定设置</button>
@@ -400,6 +402,35 @@
       </fieldset>
     </dialog>
 
+    <dialog id="quick-settings-dialog" aria-labelledby="quick-settings-title">
+      <header class="modal-heading">
+        <h2 id="quick-settings-title">快捷设置</h2>
+      </header>
+      <form id="quick-settings-form">
+        <fieldset id="quick-settings-fields" class="modal-body quick-settings-fields">
+          <label class="check-label"><input id="quick-close-tray" type="checkbox" /> 关闭主窗口时收起到系统托盘</label>
+          <label class="check-label"><input id="quick-shortcut-enabled" type="checkbox" /> 启用全局快捷键</label>
+          <div class="quick-shortcut-row">
+            <span id="quick-shortcut-label">呼出快速添加</span>
+            <button id="quick-record" class="button" type="button"
+              aria-labelledby="quick-shortcut-label quick-record" aria-pressed="false">Alt+Shift+G</button>
+            <button id="quick-reset" class="button quiet" type="button">重置</button>
+          </div>
+          <p id="quick-shortcut-status" class="hint" role="status" hidden></p>
+          <label for="quick-default-match">默认匹配方式</label>
+          <select id="quick-default-match" class="field">
+            <option value="suffix">包含子域</option>
+            <option value="exact">精确匹配</option>
+          </select>
+          <label class="check-label"><input id="quick-strip" type="checkbox" /> 包含子域时自动去掉 www.</label>
+          <p id="quick-settings-error" class="error-text" role="alert" hidden></p>
+        </fieldset>
+        <footer class="modal-footer actions">
+          <button id="quick-settings-cancel" type="button" class="button quiet">取消</button>
+          <button type="submit" class="button primary">保存</button>
+        </footer>
+      </form>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
